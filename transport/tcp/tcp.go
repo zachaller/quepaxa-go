@@ -166,7 +166,7 @@ func (t *Transport) Close() error {
 		p.close()
 	}
 	for c := range t.conns {
-		c.Close()
+		_ = c.Close()
 	}
 	t.mu.Unlock()
 	err := t.ln.Close()
@@ -222,7 +222,7 @@ func (t *Transport) accept() {
 		select {
 		case <-t.done:
 			t.mu.Unlock()
-			c.Close()
+			_ = c.Close()
 			return
 		default:
 		}
@@ -236,7 +236,7 @@ func (t *Transport) accept() {
 func (t *Transport) serve(c net.Conn) {
 	defer t.wg.Done()
 	defer func() {
-		c.Close()
+		_ = c.Close()
 		t.mu.Lock()
 		delete(t.conns, c)
 		t.mu.Unlock()
@@ -317,7 +317,7 @@ func (p *peer) run() {
 		}
 		backoff = 10 * time.Millisecond
 		err = p.write(c)
-		c.Close()
+		_ = c.Close()
 		if err != nil {
 			p.t.cfg.Logger.Debug("peer connection lost", "peer", uint64(p.id), "err", err)
 		}
@@ -348,7 +348,7 @@ func (p *peer) dial() (net.Conn, error) {
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(p.t.cfg.WriteTimeout))
 	if err := writeHello(c, hello{ClusterID: p.t.cfg.ClusterID, From: p.t.cfg.ID, To: p.id}); err != nil {
-		c.Close()
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
