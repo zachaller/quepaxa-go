@@ -1,0 +1,6 @@
+/coverage.out
+/bench.txt
+/bin/
+*.test
+/testdata/fuzz-artifacts/
+/tests/**/_artifacts/

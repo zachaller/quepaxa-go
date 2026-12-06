@@ -1,0 +1,74 @@
+# QuePaxa for Go — developer entry points. Every CI job calls one of these.
+
+GO        ?= go
+PKGS      ?= ./...
+SEEDS     ?= 200
+FUZZTIME  ?= 15s
+SIMFLAGS  ?=
+
+.PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
+        robustness e2e tla bench cover clean ci
+
+all: build vet test
+
+build:
+	$(GO) build $(PKGS)
+
+vet:
+	$(GO) vet $(PKGS)
+
+lint:
+	golangci-lint run $(PKGS)
+
+## Unit tests, datadriven goldens and a short simulator run, with the race detector.
+test:
+	$(GO) test -race -count=1 $(PKGS)
+
+test-short:
+	$(GO) test -short -count=1 $(PKGS)
+
+## Regenerate datadriven golden files after an intentional output change.
+rewrite:
+	$(GO) test ./quepaxatest/... -count=1 -rewrite
+
+## Deterministic simulation over many seeds (see docs/testing.md).
+sim:
+	$(GO) test ./internal/sim/ -count=1 -run 'TestSim' -sim.seeds=$(SEEDS) $(SIMFLAGS)
+
+sim-long:
+	$(GO) test ./internal/sim/ -count=1 -timeout 2h -run 'TestSim' -sim.seeds=20000 -sim.long $(SIMFLAGS)
+
+## Every canary bug must be caught by the simulator.
+canary:
+	$(GO) test ./internal/sim/ -count=1 -run 'TestCanaries' -v
+
+## Short native fuzzing of every fuzz target.
+fuzz-smoke:
+	@set -e; for pkg in $$($(GO) list ./...); do \
+	  for f in $$($(GO) test -list '^Fuzz' $$pkg 2>/dev/null | grep '^Fuzz' || true); do \
+	    echo "== $$pkg $$f"; $(GO) test $$pkg -run '^$$' -fuzz "^$$f$$" -fuzztime $(FUZZTIME); \
+	  done; done
+
+## Linearizability under faults, in-process cluster.
+robustness:
+	$(GO) test ./tests/robustness/... -count=1 -timeout 30m -v
+
+## Multi-process chaos (builds the server binary).
+e2e:
+	$(GO) test ./tests/e2e/... -count=1 -timeout 30m -v
+
+## TLA+ model checking (downloads TLC on first use).
+tla:
+	./tla/run.sh
+
+bench:
+	$(GO) test -run '^$$' -bench . -benchmem -count=5 ./qpb/ ./wal/ . ./tests/bench/... | tee bench.txt
+
+cover:
+	$(GO) test -count=1 -coverprofile=coverage.out ./ ./qpb/ ./wal/ ./vfs/ ./node/ ./kv/
+	$(GO) tool cover -func=coverage.out | tail -1
+
+ci: build vet lint test canary sim fuzz-smoke
+
+clean:
+	rm -rf coverage.out bench.txt
