@@ -7,7 +7,7 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness e2e tla bench cover clean ci
+        robustness robustness-long e2e tla bench cover clean ci
 
 all: build vet test
 
@@ -20,9 +20,10 @@ vet:
 lint:
 	golangci-lint run $(PKGS)
 
-## Unit tests, datadriven goldens and a short simulator run, with the race detector.
+## Unit tests, datadriven goldens, a short simulator run and short
+## robustness runs, with the race detector (multi-process e2e is skipped).
 test:
-	$(GO) test -race -count=1 $(PKGS)
+	$(GO) test -race -short -count=1 $(PKGS)
 
 test-short:
 	$(GO) test -short -count=1 $(PKGS)
@@ -52,6 +53,10 @@ fuzz-smoke:
 ## Linearizability under faults, in-process cluster.
 robustness:
 	$(GO) test ./tests/robustness/... -count=1 -timeout 30m -v
+
+## Longer robustness runs with the race detector.
+robustness-long:
+	QUEPAXA_ROBUSTNESS_DURATION=60s $(GO) test -race ./tests/robustness/... -count=1 -timeout 60m -v
 
 ## Multi-process chaos (builds the server binary).
 e2e:
