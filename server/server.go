@@ -267,13 +267,15 @@ func (s *Server) Stop() {
 	}
 	s.closed = true
 	s.mu.Unlock()
+	// Stop the node first: requests waiting on it then fail at once and the
+	// HTTP server drains quickly.
+	if s.node != nil {
+		s.node.Stop()
+	}
 	if s.http != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = s.http.Shutdown(ctx)
 		cancel()
-	}
-	if s.node != nil {
-		s.node.Stop()
 	}
 	if s.tr != nil {
 		_ = s.tr.Close()

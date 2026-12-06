@@ -59,6 +59,7 @@ type Config struct {
 // Client is safe for concurrent use.
 type Client struct {
 	cfg      Config
+	eps      atomic.Pointer[[]string]
 	hc       *http.Client
 	next     atomic.Uint64
 	sessions chan *session
@@ -97,8 +98,22 @@ func New(cfg Config) (*Client, error) {
 		c.sessions <- &session{id: randUint64()}
 	}
 	c.next.Store(randUint64())
+	c.SetEndpoints(cfg.Endpoints)
 	return c, nil
 }
+
+// SetEndpoints replaces the endpoints (for example after a membership
+// change). In-flight requests are not affected.
+func (c *Client) SetEndpoints(eps []string) {
+	if len(eps) == 0 {
+		return
+	}
+	cp := append([]string(nil), eps...)
+	c.eps.Store(&cp)
+}
+
+// Endpoints returns the current endpoints.
+func (c *Client) Endpoints() []string { return append([]string(nil), *c.eps.Load()...) }
 
 // Close releases idle connections.
 func (c *Client) Close() { c.hc.CloseIdleConnections() }
@@ -218,7 +233,8 @@ func (c *Client) retry(ctx context.Context, f func(ctx context.Context, ep strin
 	backoff := 5 * time.Millisecond
 	var last error
 	for {
-		ep := c.cfg.Endpoints[c.next.Add(1)%uint64(len(c.cfg.Endpoints))]
+		eps := *c.eps.Load()
+		ep := eps[c.next.Add(1)%uint64(len(eps))]
 		actx, cancel := context.WithTimeout(ctx, c.cfg.AttemptTimeout)
 		err := f(actx, ep)
 		cancel()

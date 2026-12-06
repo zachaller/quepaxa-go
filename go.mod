@@ -3,6 +3,7 @@ module github.com/zachaller/quepaxa-go
 go 1.24
 
 require (
+	github.com/anishathalye/porcupine v1.0.2
 	github.com/cockroachdb/datadriven v1.0.3
 	github.com/prometheus/client_golang v1.20.5
 )
