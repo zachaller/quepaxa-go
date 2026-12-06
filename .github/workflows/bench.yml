@@ -1,0 +1,34 @@
+name: bench
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # Micro-benchmarks of the PR head against its base, reported with benchstat.
+  # Shared runners are noisy: read the report as a hint, not a gate.
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Benchmark head
+        run: make bench-micro BENCHOUT=/tmp/head.txt
+      - name: Benchmark base
+        if: github.event_name == 'pull_request'
+        run: |
+          git checkout --quiet ${{ github.event.pull_request.base.sha }}
+          make bench-micro BENCHOUT=/tmp/base.txt || true
+          git checkout --quiet -
+      - name: Compare
+        run: |
+          go run golang.org/x/perf/cmd/benchstat@latest $( [ -s /tmp/base.txt ] && echo base=/tmp/base.txt ) head=/tmp/head.txt | tee /tmp/benchstat.txt
+          { echo '```'; cat /tmp/benchstat.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench
+          path: /tmp/*.txt

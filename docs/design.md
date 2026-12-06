@@ -1,0 +1,276 @@
+# QuePaxa for Go: design
+
+This document describes the protocol as implemented, the parts that go
+beyond the paper, and why each of them is safe. The per-slot consensus
+algorithm follows *QuePaxa: Escaping the Tyranny of Timeouts in Consensus*
+(SOSP 2023), Algorithms 3 and 4. Everything about crash recovery, durability,
+multi-slot logs, catch-up, compaction, membership and identity is original
+to this implementation, because the paper and its reference implementation
+assume crash-stop processes with in-memory state and a static membership.
+
+## 1. Model
+
+- Crash-recovery processes with durable storage. A process may lose
+  everything it did not fsync. Disks may tear the tail of a write.
+- Asynchronous network: messages can be lost, duplicated, reordered and
+  delayed arbitrarily. Safety never depends on timing.
+- Liveness needs a majority of each configuration's voters to be up and
+  connected, and needs the adversary not to see message contents. The
+  paper's randomized rounds assume a content-oblivious scheduler, so use TLS
+  between replicas in production.
+- No Byzantine faults. Replica IDs are never reused.
+
+## 2. Per-slot consensus
+
+### Recorder (Interval Summary Register)
+
+Every replica keeps, per slot, `RecorderState{Step, First, Agg, Prev}`.
+
+`record(s, v)` (recorder.go) does the following:
+
+- `s == Step`: `Agg = max(Agg, v)`.
+- `s > Step`: `Prev = (s == Step+1 ? Agg : nil)`, `Step = s`, `First = Agg = v`.
+- `s < Step`: ignored.
+
+It always replies `(Step, First, Prev)`. This is the paper's interval summary
+register, which summarises the proposals of step `s` (first and maximum) and
+the maximum of step `s-1`.
+
+### Proposer
+
+Steps are numbered `step = 4·round + phase`, starting at 4 (round 1,
+phase 0). In each step the proposer sends `Record` to every voter of the
+slot's configuration and waits for a majority of matching replies.
+
+- **Priority.** Phase 0 picks a fresh random 64-bit priority. The one
+  exception is the slot's leader at step 4, which uses the top priority `H`.
+- **Catch-up.** A reply with a higher step makes the proposer jump to that
+  step and adopt its `First`.
+- **Phase 0.** If every reply's `First` carries priority `H` and the *same
+  proposal ID*, the proposer decides. This is the fast path: one round trip.
+  Otherwise `p = max(First)`.
+- **Phase 1.** No-op.
+- **Phase 2.** If `p` equals `max(Prev)`, the proposer decides.
+- **Phase 3.** `p = max(Prev)`, then the next round starts.
+
+Proposals are totally ordered by `(priority, replica, incarnation, seq)`. From
+round 2 on, each round decides with probability above ½ whatever the
+scheduling, so termination never depends on timeouts.
+
+## 3. Crash recovery and durability
+
+| Hazard | Rule | Where |
+|---|---|---|
+| A recorder forgets what it told a proposer | Recorder state is fsynced before the `RecordReply` leaves, including the reply to itself (stepped back in at `Advance`) | `Ready.MessagesAfterSync` |
+| A restarted proposer reuses proposal IDs | Every boot persists a new *incarnation* before anything carrying it is sent; IDs are `(replica, incarnation, seq)` | `NewRawNode`, `incDurable` |
+| Replies from an old step or incarnation are miscounted | Replies are matched on `(ReqStep, ReqID, ReqIncarnation)` and counted once per voter. Matching is not on a retransmit counter, which livelocks when RTT exceeds the retransmit interval | `proposer.onReply` |
+| Two different `H` proposals in one slot | See §3.1 | `fastPathAllowed` |
+| A torn write damages the log | WAL frames are CRC-chained, and torn tails are repaired. Unexplained damage is a hard error, never silently skipped | `wal` |
+
+### 3.1 The fast-path fence
+
+The fast path is safe only if step 4 of a slot never sees two *different*
+proposals with priority `H`. A leader that crashes after sending an `H`
+Record and restarts with a new incarnation could propose again in the same
+slot. Three rules prevent this:
+
+1. `H` is used only at step 4, and only by the slot's leader under the
+   slot's configuration (`config(k)` is unique, §5).
+2. **The fence.** `HardState.Fence` is durable, and `H` is used only for slots
+   `> bootFence`, the fence read at boot. Before the first `H` Record for a
+   slot above the durable fence leaves, the fence is raised in chunks
+   (`FenceChunk`, default 128) and fsynced. An `H` Record above the durable
+   fence is held in `MessagesAfterSync`. So a restarted replica never uses `H`
+   in any slot an earlier incarnation could have used it in. The cost is at
+   most `FenceChunk` slots without the fast path after each restart.
+3. **Within an incarnation**, `H` is used at most once per slot: only for slots
+   above `lastHSlot`. A proposer can be abandoned and the slot re-proposed,
+   for example after a `Compacted` reply, and that re-proposal must not use
+   `H` again.
+
+The fast-path check also requires one identical *proposal ID* across the
+quorum, not just priority `H`. This is defence in depth, not a separate
+safety rule. While the fence holds, a slot never has two `H` proposals (the
+TLA+ invariant `UniqueH`), so the same-ID check is implied. TLC confirms that
+removing it alone does not break agreement. It matters only if the fence
+fails, and that bug (canary `secondH`) breaks agreement by itself.
+
+### 3.2 The `Ready` contract
+
+| Outgoing | Must be durable first |
+|---|---|
+| `RecordReply`, including to self | that slot's recorder state |
+| `Record` with `H` above the durable fence | the raised fence |
+| anything carrying a new incarnation | the incarnation |
+| `Record` without `H`, `Decide`, `Fetch`, `Forward`, heartbeats | nothing |
+| deleting recorder state of a decided slot | the decision and its payload |
+| deleting anything at or below the floor | the snapshot covering it |
+
+Write order within a Ready is: snapshot, then HardState, then recorder
+states, then decisions. A crash can keep any prefix of these writes, and
+every prefix is safe:
+
+- the snapshot is durable before a floor that covers it;
+- the fence is durable before any recorder state carrying `H` for slots
+  under it.
+
+At boot the floor is reset to the snapshot index, which repairs a crash
+between the snapshot and the HardState.
+
+## 4. The multi-slot log
+
+- **Independent instances.** Each slot is an independent consensus instance.
+  A slot's value is a list of batches, and the log is applied in slot order.
+- **Pipelining.** Each replica keeps at most `Window` slots in flight beyond
+  its decided prefix, where `Window ≤ α`.
+- **Batching.** The runtime drains concurrent proposals into one batch per
+  loop iteration. A proposer packs idle batches up to `MaxProposalBytes`.
+- **Hedging.** Each slot has an order: its configuration's `HedgeOrder`,
+  rotated per epoch under the round-robin and adaptive policies. The replica
+  at *effective* position `j` acts after `j·HedgeTicks` ticks; effective
+  positions skip suspected peers. Suspicion affects only performance, never
+  safety. Non-leaders forward their batches to the effective leader and
+  propose themselves when their turn comes.
+- **Gap filling.** An open but undecided slot (seen in a Record) is finished
+  by whoever's turn it is. Such a replica proposes its own idle work, or else
+  the value it saw in its recorder's `Agg`, so it helps rather than competes.
+  A proposer never sends a no-op while it holds a real batch.
+- **Exactly-once batches.** A batch carries `(origin, incarnation, seq)`. The
+  dedup state is a pure function of the decided prefix, kept in snapshots as
+  a per-origin floor plus the set of applied sequence numbers above it.
+  Duplicates are dropped deterministically on every replica. A batch from an
+  older incarnation of its origin is never applied after a newer one. Client
+  exactly-once across retries is a separate, higher layer: KV sessions (§8).
+- **Pending configuration changes.** While a decided change is not yet
+  effective, replicas drive the log to its effective slot with hedged no-op
+  slots. Without client traffic, a removed member would otherwise never
+  become safe to decommission.
+
+## 5. Configurations and membership
+
+- **α-window.** A change decided at slot `i` governs slots `≥ i+α`. A
+  replica proposes in slot `k` only when it knows the decided prefix through
+  `k−α`, so `config(k)`, its voters, quorum and leader are unique and agreed
+  on by every replica. This is checked by the simulator's
+  `CONFIG AGREEMENT` invariant and by TLA+ `Reconfig.tla`.
+- **Change types.**
+  - `AddLearner` adds a non-voting member that receives decisions.
+  - `Promote` makes a learner a voter.
+  - `Remove` removes a member.
+  - `BindUUID` binds a member's storage UUID.
+  - `SetHedgeOrder` changes the hedging order (tuner).
+
+  Invalid changes are rejected deterministically. Examples:
+  - an unknown ID;
+  - a reused ID;
+  - removing the last voter;
+  - a stale tuning epoch.
+
+  A rejected change has no effect, and the origin receives the error.
+- **Promotion gate.** Before it proposes `Promote`, the server checks
+  `RawNode.LearnerReady`. The learner must have been heard from recently and
+  must report a durable watermark within `PromoteMaxLag` slots of the
+  server's commit index. This is an admission check, not a safety rule:
+  promoting a learner that is far behind is safe, but the learner adds no
+  fault tolerance until it catches up, and while it lags one more failure
+  can cost the quorum. `--force` skips it.
+- **Decommission gate.** A removed replica must keep serving fetches and
+  snapshots until `SafeToDecommission` reports true. That happens once a
+  majority of `config(e)`, where `e` is the effective slot of the removal,
+  reports a durable watermark `≥ e−1`. Without this gate, one disk loss in
+  the new configuration right after the change could lose acknowledged
+  writes that only the removed member and a minority held durably. The
+  canary `EarlyDecommission` demonstrates this in TLA+.
+- **Identity.** Each data directory has a random storage UUID. A member
+  binds it through the log (`BindUUID`), and every message carries the
+  sender's UUID. A replica refuses messages whose UUID differs from the
+  bound one and tells the sender, which halts with `ErrIdentityReplaced`.
+  This happens, for example, when a replica restarted on a wiped disk: it has
+  lost recorder state it promised to keep, so it must rejoin as a new member
+  with a new ID.
+- **Lagging non-members.** A replica answers messages from a lagging
+  non-member with a heartbeat. A member removed while it was behind gets no
+  regular heartbeats, so without this it would never learn it lags.
+
+## 6. Catch-up, compaction and snapshots
+
+- **Learning decisions.**
+  - Decisions are broadcast (`Decide`).
+  - Every message piggybacks the sender's durable-commit watermark.
+  - A `Record` for an already-decided slot is answered with the decision.
+- **Fetching.** A replica that lags behind a live peer's watermark for longer
+  than a hysteresis interval sends `Fetch` to the most advanced peer. The
+  answer is a run of decisions, or a snapshot when the range was compacted.
+- **Compaction floor.** `Compact` records a snapshot of the applied state
+  together with the configuration history and dedup state, and raises the
+  durable `Floor`.
+  - A `Record` at or below the floor gets `Compacted` and never creates
+    recorder state, because state below the floor would be garbage that could
+    later be mistaken for a promise.
+  - Installing a snapshot deletes recorder state only at or below its index.
+    State above it may be part of a quorum for a later slot.
+- **Proposals settled by a snapshot.** A replica that catches up through a
+  snapshot never sees the committed entries it covers. The runtime settles
+  every pending proposal and read barrier that the dedup state shows as
+  applied. A proposal then returns `ErrResultCompacted`, meaning applied but
+  with its result unknown on this replica. A KV session retry returns the
+  cached result.
+
+## 7. Leader tuning
+
+There are three hedging policies:
+
+- **`Static`** always uses the configured order.
+- **`RoundRobin`** rotates the order by one every epoch, where an epoch is
+  `EpochLength` slots.
+- **`Adaptive`** first explores for `2n+1` epochs with round-robin. After
+  that, each replica measures epoch commit times, attributes them to the
+  epoch's leader with an EWMA, and may propose a `SetHedgeOrder` for a
+  future epoch, sorted by speed. The order is agreed through the log under
+  the α rule. The first proposal decided for an epoch wins, and later ones
+  are rejected as stale.
+
+## 8. Runtime and KV service
+
+- **`node`** drives one `RawNode` from one goroutine:
+  1. tick;
+  2. step received messages (drained in bulk);
+  3. batch proposals;
+  4. handle `Ready` by the contract above;
+  5. apply committed entries to the `StateMachine`;
+  6. resolve futures.
+
+  Read barriers are an `EntryBarrier` shared by all readers waiting at the
+  same moment. A local read after the barrier is linearizable. Quorum
+  `ReadIndex` is not used, because it is unsafe across membership changes
+  unless it is iterated over configurations.
+- **`walstore`** persists a Ready in contract order to the WAL. Snapshots are
+  separate files, written to a temporary file, synced, renamed, and the
+  directory synced, before the WAL references them. A checkpoint re-logs
+  exactly the live state, and old segments are then garbage-collected.
+- **`kv`** applies `put`, `delete`, `cas` and `get` with client sessions:
+  - each session remembers the highest sequence number applied and its
+    response, so a retry gets the cached response and an older sequence
+    number is rejected;
+  - sessions are evicted deterministically, least recently used by slot;
+  - snapshots encode deterministically.
+- **`server`, `client`, `cmd`.**
+  - The server offers an HTTP/JSON API, Prometheus metrics, health checks,
+    pprof and failpoints.
+  - The client fails over between endpoints and pools exactly-once write
+    sessions.
+  - The command-line tools are the `quepaxa-kv` server, `quepaxactl` and
+    `quepaxa-bench`.
+
+## 9. Known limitations
+
+- Values travel by value. Replies elide values equal to the request's, but
+  there is no value-by-reference scheme for large batches.
+- Persisting is synchronous per Ready (one fsync per loop iteration).
+  Asynchronous, pipelined storage writes would raise throughput on slow
+  disks.
+- The client API is HTTP/JSON. There is no gRPC (no `protoc` in the build
+  environment).
+- `fsync` failure handling follows the fsyncgate conclusion: the WAL becomes
+  permanently unusable and the replica stops. Some kernels mark pages clean
+  after a failed fsync, and no WAL can detect that.

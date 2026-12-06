@@ -1,0 +1,8 @@
+# TLC jar cache (downloaded by run.sh)
+.cache/
+# TLC output
+states/
+*_TTrace_*.tla
+*_TTrace_*.bin
+*.out
+_artifacts/

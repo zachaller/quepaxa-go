@@ -1,0 +1,252 @@
+# Testing
+
+The test framework is layered. Each layer catches a different class of bug,
+and every layer is runnable locally with `make`.
+
+| Layer | Where | Run |
+|---|---|---|
+| Unit and table tests | every package | `make test` |
+| Data-driven interaction tests (golden files) | `quepaxatest/` | `make test`; `make rewrite` after intentional changes |
+| Deterministic simulation with invariants | `internal/sim/` | `make sim SEEDS=300`, `make sim-long` |
+| Canary bugs (the simulator must catch each) | `internal/sim/` | `make canary` |
+| Native fuzzing | `qpb`, `wal`, `kv` | `make fuzz-smoke FUZZTIME=30s` |
+| WAL crash, fault-injection and randomized recovery | `wal/`, `walstore/`, `vfs/` | `make test` |
+| Linearizability under faults, in-process | `tests/robustness/` | `make robustness` |
+| Multi-process chaos | `tests/e2e/` | `make e2e` |
+| TLA+ model checking | `tla/` | `make tla` |
+| Benchmarks | root, `qpb`, `wal`, `tests/bench` | `make bench` |
+
+## Data-driven interaction tests
+
+`quepaxatest` scripts clusters of `RawNode`s step by step and compares the
+transcript with golden files in `quepaxatest/testdata/`. These tests pin down
+exact protocol behaviour:
+
+- the fast path;
+- forwarding to the leader;
+- hedging;
+- the fence after a restart;
+- snapshot install;
+- membership changes and the decommission gate.
+
+Commands include:
+
+- cluster setup: `add-nodes`, `add-learner`, `crash`, `restart`;
+- proposals: `propose`, `propose-conf-change`;
+- driving the cluster: `process-ready`, `deliver-msgs`, `drop`, `stabilize`,
+  `tick`, `run`;
+- inspection and maintenance: `compact`, `status`, `log`,
+  `safe-to-decommission`.
+
+## Deterministic simulation
+
+`internal/sim` runs whole clusters on virtual time from one seed. The same
+seed produces the same execution: `TestDeterminism` asserts the trace hash.
+Every message goes through the wire codec.
+
+**Faults.**
+
+- Network: loss, duplication, reordering, delay, symmetric and asymmetric
+  partitions.
+- Crashes: crashes that lose unsynced writes, and crashes in the middle of
+  persisting a Ready (an arbitrary prefix of its writes survives).
+- Membership churn: add learner, promote, remove, decommission.
+- Compaction pressure.
+
+**Profiles.** `calm`, `default`, `five-replicas`, `lossy`, `crashy`,
+`compacting`, `churn`, `churn-five`, `round-robin`, `adaptive`.
+
+**Invariants, checked continuously.**
+
+- **Agreement.** At most one decided value per slot, across replicas and
+  across restarts.
+- **Validity.** Decided values were proposed.
+- **Consistency.** Applied prefixes are identical (hash chain), and no batch
+  is applied twice.
+- **Durability.** Acknowledged operations are never lost.
+- **Externalisation.** No message carries an incarnation before it is
+  durable.
+- **Fence.**
+  - No two different `H` proposals in one slot are sent on the wire.
+  - A replica's own step-4 `H` Record is never sent above its durable fence.
+- **Storage.**
+  - No state is held at or below the floor.
+  - Installing a snapshot preserves recorder state above its index.
+  - Recorder steps never go backwards, and recorder state never regresses
+    within a step.
+- **Config agreement.** Every slot is governed by one configuration on every
+  replica.
+- **End of run.** Convergence, and liveness after healing: operations
+  submitted after the network heals must be applied.
+
+Reproduce a failure exactly:
+
+```
+go test ./internal/sim -run 'TestSim/churn-five$' -sim.seed=41 -v
+```
+
+### Canaries
+
+`quepaxa.TestingKnobs` reintroduce known-fatal bugs, and `TestCanaries`
+asserts that the simulator reports each one:
+
+- skipping fsync;
+- ignoring the fence;
+- not echoing the step;
+- no compaction floor;
+- wiping recorder state on snapshot;
+- ignoring α;
+- no dedup;
+- recorder amnesia.
+
+`EarlyDecommission` needs a disk loss right after a decommission, which the
+simulator rarely produces; TLA+ refutes it instead (see below).
+`NoSameIDFastPath` is not a fatal bug on its own: the fence already rules
+out a second `H` proposal (see `docs/design.md`, section 3.1).
+
+## Robustness suite (Porcupine)
+
+`tests/robustness` runs real servers (WAL, TCP, HTTP API) in the test
+process.
+
+- **Disks.** Each disk is a `vfs.MemFS` with power-loss semantics.
+- **Peer traffic.** All peer traffic goes through a fault proxy
+  (`tests/framework/proxy.go`). The proxy reads the transport handshake to
+  learn the sender, so faults apply per directed link.
+- **Power-loss crash.**
+  1. Isolate the replica.
+  2. Take a crash clone of its disk, which keeps only what was synced, with
+     torn unsynced writes.
+  3. Stop the replica.
+  4. Restart it on the clone.
+
+Scenarios:
+
+- `no-faults`
+- `crash-restart`
+- `crash-two-of-five`
+- `whole-cluster-power-loss`
+- `isolate-member`
+- `split-five`
+- `slow-flaky-network`
+- `compaction-with-crashes` (a snapshot every 10 slots)
+- `replace-members` (continuous learner → voter → remove → decommission)
+- `replace-member-with-crashes`
+
+Each scenario does the following:
+
+1. Clients issue random `put`, `get`, `delete` and `cas` requests on a small
+   key space, with unique written values and session retries.
+2. The history is checked with Porcupine against a key-partitioned model that
+   also checks the previous values reported by writes.
+3. All replicas must converge to byte-identical state machine snapshots.
+
+`TestCanaryStaleReads` shows the checker has teeth. Serializable (local)
+reads under partitions must be reported as non-linearizable.
+
+Environment variables:
+
+- `QUEPAXA_ROBUSTNESS_DURATION`: length of the fault phase (default 5s; 2s
+  with `-short`).
+- `QUEPAXA_SEED`: replay a run.
+- `QUEPAXA_ARTIFACTS`: where reports are kept. A failing run writes
+  `linearizability.html` (a visualization) and `history.json` there.
+
+## Multi-process chaos
+
+`tests/e2e` builds `quepaxa-kv` with `-tags failpoints` and runs replicas as
+OS processes behind the same proxy.
+
+Scenarios:
+
+- SIGKILL;
+- SIGSTOP/SIGCONT;
+- process exits at failpoints on the write path, under heavy compaction:
+  - `beforePersist`, `afterPersist`, `afterApply`;
+  - `walstoreBeforeSync`, `walstoreAfterSync`;
+  - `walstoreBeforeCheckpoint`, `walstoreBeforeRename`;
+- partitions combined with kills, on five members.
+
+Failpoints are compiled in only with the `failpoints` build tag, and are
+no-ops otherwise. They are armed over HTTP
+(`PUT /debug/failpoints/{name}` with a spec such as `10%exit`, `3*panic` or
+`sleep(50)`), or through `QUEPAXA_FAILPOINTS=name=spec;...`.
+
+## TLA+
+
+`tla/` holds two specs:
+
+- **`QuePaxa.tla`** covers a single slot with crash recovery, incarnations,
+  the fast-path fence and reply matching.
+- **`Reconfig.tla`** abstracts consensus to choose-once slots. It checks:
+  - the α-window;
+  - durable watermarks, copying and snapshot install;
+  - disk loss (at most f per configuration);
+  - the decommission gate.
+
+Each model is `tla/models/<Spec>_<name>.cfg`. `make tla` (`tla/run.sh`)
+downloads a pinned, checksum-verified TLC release and checks every model.
+
+- **Main models must pass.**
+- **Canary models** start with `\* expect: <Invariant>`. Each one turns on a
+  deliberately broken variant, and TLC must report that exact invariant
+  violated.
+- **Large models** are marked `\* nightly`. `make tla TLAFLAGS=--quick`
+  skips them; that is what runs on every push.
+
+| Model | Checks | Result |
+|---|---|---|
+| `QuePaxa_main_round1` | 2 proposers, round 1, priorities {1,2} plus H | passes (64k states) |
+| `QuePaxa_main_rounds` | 2 proposers, two full rounds | passes (221k states) |
+| `QuePaxa_main_restart` | leader restarts once with the fence | passes (708k states) |
+| `QuePaxa_nightly_restart` | as above, with priorities {1,2} plus H | passes (3.6M states, nightly) |
+| `QuePaxa_canary_amnesia` | a restarted recorder forgets its state | Agreement violated |
+| `QuePaxa_canary_secondH` | a restarted leader ignores the fence | Agreement violated |
+| `QuePaxa_canary_noStepEcho` | replies to an earlier step count toward the quorum | Agreement violated (round 2) |
+| `Reconfig_alpha1`, `Reconfig_alpha2` | 4 replicas, 4 slots, add or replace a member | pass (~170k states each) |
+| `Reconfig_canary_noAlphaWait` | deciding slot k before knowing slots through k−α | SlotAgreement violated |
+| `Reconfig_canary_earlyDecommission` | decommissioning without the gate | Recoverability violated |
+| `Reconfig_canary_installTruncates` | snapshot install discards log entries above the snapshot | Recoverability violated |
+
+The abstractions are explained in each spec's header comment. Each one is
+sound for the properties checked. What is **not** model-checked:
+
+- proposer restarts other than the leader's;
+- restarts beyond round 1;
+- three or more proposers;
+- reconfiguration beyond 4 slots.
+
+The simulator and the robustness suites cover these.
+
+### Trace validation
+
+`make tla-trace` checks that the Go code behaves as the spec says:
+
+1. **Export.** The simulator exports traces (`internal/sim/tlatrace.go`, test
+   `TestExportTLATrace`). Each trace covers the six busiest slots of one
+   seed: recorder transitions, Records sent, fast-path decisions, decisions
+   and restarts.
+2. **Normalise.** Priorities and proposal IDs become dense ranks, which
+   keeps the order `Proposal.Compare` uses.
+3. **Check.** `tla/trace.sh` runs TLC on `tla/TraceValidation.tla` for each
+   trace. That module instantiates `QuePaxa.tla` and checks:
+   - every recorder transition is the spec's `RecordStep`;
+   - recorder state for a slot changes only through Record steps within an
+     incarnation;
+   - H is used only at step 4, with one H proposal per slot;
+   - the fast path decides only H proposals;
+   - agreement and validity per slot;
+   - incarnations only grow.
+
+A trace that fails is copied, with the TLC log, to `tla/_artifacts/`.
+Altered traces (a lost maximum, a second H proposal, a conflicting decision)
+are each rejected, so the check is not vacuous.
+
+## CI
+
+| Workflow | What it runs |
+|---|---|
+| `ci` | build, vet, lint, `make test` (race detector), canaries, a 300-seed simulator sweep, fuzz smoke |
+| `robustness` | in-process robustness and multi-process e2e, uploading reports on failure |
+| `nightly` | 20,000-seed simulator sweep, 5-minute fuzzing per target, long robustness and e2e runs |
+| `bench` | on pull requests: protocol, codec and WAL micro-benchmarks of head vs. base, compared with benchstat in the job summary |

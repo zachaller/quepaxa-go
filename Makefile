@@ -7,7 +7,7 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness e2e tla bench cover clean ci
+        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci
 
 all: build vet test
 
@@ -20,9 +20,10 @@ vet:
 lint:
 	golangci-lint run $(PKGS)
 
-## Unit tests, datadriven goldens and a short simulator run, with the race detector.
+## Unit tests, datadriven goldens, a short simulator run and short
+## robustness runs, with the race detector (multi-process e2e is skipped).
 test:
-	$(GO) test -race -count=1 $(PKGS)
+	$(GO) test -race -short -count=1 $(PKGS)
 
 test-short:
 	$(GO) test -short -count=1 $(PKGS)
@@ -53,16 +54,32 @@ fuzz-smoke:
 robustness:
 	$(GO) test ./tests/robustness/... -count=1 -timeout 30m -v
 
+## Longer robustness runs with the race detector.
+robustness-long:
+	QUEPAXA_ROBUSTNESS_DURATION=60s $(GO) test -race ./tests/robustness/... -count=1 -timeout 60m -v
+
 ## Multi-process chaos (builds the server binary).
 e2e:
 	$(GO) test ./tests/e2e/... -count=1 -timeout 30m -v
 
-## TLA+ model checking (downloads TLC on first use).
+## TLA+ model checking (downloads a pinned TLC on first use).
+## TLAFLAGS=--quick skips the large models marked "nightly".
+TLAFLAGS ?=
 tla:
-	./tla/run.sh
+	./tla/run.sh $(TLAFLAGS)
+
+## Check simulator traces of the Go code against the TLA+ spec.
+TRACE_SEEDS ?= 3
+tla-trace:
+	./tla/trace.sh $(TRACE_SEEDS)
 
 bench:
 	$(GO) test -run '^$$' -bench . -benchmem -count=5 ./qpb/ ./wal/ . ./tests/bench/... | tee bench.txt
+
+## Protocol, codec and WAL micro-benchmarks only (used by the bench workflow).
+BENCHOUT ?= bench.txt
+bench-micro:
+	$(GO) test -run '^$$' -bench . -benchmem -count=6 ./qpb/ ./wal/ . | tee $(BENCHOUT)
 
 cover:
 	$(GO) test -count=1 -coverprofile=coverage.out ./ ./qpb/ ./wal/ ./vfs/ ./node/ ./kv/
