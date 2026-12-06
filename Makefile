@@ -62,9 +62,11 @@ robustness-long:
 e2e:
 	$(GO) test ./tests/e2e/... -count=1 -timeout 30m -v
 
-## TLA+ model checking (downloads TLC on first use).
+## TLA+ model checking (downloads a pinned TLC on first use).
+## TLAFLAGS=--quick skips the large models marked "nightly".
+TLAFLAGS ?=
 tla:
-	./tla/run.sh
+	./tla/run.sh $(TLAFLAGS)
 
 ## Check simulator traces of the Go code against the TLA+ spec.
 TRACE_SEEDS ?= 3

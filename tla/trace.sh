@@ -4,15 +4,12 @@
 #
 #   tla/trace.sh [SEEDS]        default 3 seeds per profile
 #
-# Uses the TLC jar that run.sh downloads into tla/.cache.
+# Uses the TLC release that run.sh pins and downloads into tla/.cache.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 seeds=${1:-3}
-jar=$here/.cache/tla2tools.jar
-if [[ ! -f $jar ]]; then
-  "$here/run.sh" --fetch-only
-fi
+jar=$("$here/run.sh" --fetch-only)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
