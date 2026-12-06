@@ -99,8 +99,10 @@ asserts that the simulator reports each one:
 - no dedup;
 - recorder amnesia.
 
-`NoSameIDFastPath` and `EarlyDecommission` need adversarial schedules the
-simulator rarely produces. They are refuted by TLA+ instead (see below).
+`EarlyDecommission` needs a disk loss right after a decommission, which the
+simulator rarely produces; TLA+ refutes it instead (see below).
+`NoSameIDFastPath` is not a fatal bug on its own: the fence already rules
+out a second `H` proposal (see `docs/design.md`, section 3.1).
 
 ## Robustness suite (Porcupine)
 
@@ -172,15 +174,49 @@ no-ops otherwise. They are armed over HTTP
 
 ## TLA+
 
-`tla/` holds `QuePaxa.tla` and `Reconfig.tla`:
+`tla/` holds two specs:
 
-- **`QuePaxa.tla`** covers a single slot with crash-recovery, incarnations
-  and the fence.
-- **`Reconfig.tla`** abstracts consensus and checks the α-window, the floor,
-  snapshot install and the decommission gate.
+- **`QuePaxa.tla`** covers a single slot with crash recovery, incarnations,
+  the fast-path fence and reply matching.
+- **`Reconfig.tla`** abstracts consensus to choose-once slots. It checks:
+  - the α-window;
+  - durable watermarks, copying and snapshot install;
+  - disk loss (at most f per configuration);
+  - the decommission gate.
 
-Model configurations check agreement. Canary configurations must make TLC
-report a violation. `make tla` downloads TLC on first use.
+Each model is `tla/models/<Spec>_<name>.cfg`. `make tla` (`tla/run.sh`)
+downloads a pinned, checksum-verified TLC release and checks every model.
+
+- **Main models must pass.**
+- **Canary models** start with `\* expect: <Invariant>`. Each one turns on a
+  deliberately broken variant, and TLC must report that exact invariant
+  violated.
+- **Large models** are marked `\* nightly`. `make tla TLAFLAGS=--quick`
+  skips them; that is what runs on every push.
+
+| Model | Checks | Result |
+|---|---|---|
+| `QuePaxa_main_round1` | 2 proposers, round 1, priorities {1,2} plus H | passes (64k states) |
+| `QuePaxa_main_rounds` | 2 proposers, two full rounds | passes (221k states) |
+| `QuePaxa_main_restart` | leader restarts once with the fence | passes (708k states) |
+| `QuePaxa_nightly_restart` | as above, with priorities {1,2} plus H | passes (3.6M states, nightly) |
+| `QuePaxa_canary_amnesia` | a restarted recorder forgets its state | Agreement violated |
+| `QuePaxa_canary_secondH` | a restarted leader ignores the fence | Agreement violated |
+| `QuePaxa_canary_noStepEcho` | replies to an earlier step count toward the quorum | Agreement violated (round 2) |
+| `Reconfig_alpha1`, `Reconfig_alpha2` | 4 replicas, 4 slots, add or replace a member | pass (~170k states each) |
+| `Reconfig_canary_noAlphaWait` | deciding slot k before knowing slots through k−α | SlotAgreement violated |
+| `Reconfig_canary_earlyDecommission` | decommissioning without the gate | Recoverability violated |
+| `Reconfig_canary_installTruncates` | snapshot install discards log entries above the snapshot | Recoverability violated |
+
+The abstractions are explained in each spec's header comment. Each one is
+sound for the properties checked. What is **not** model-checked:
+
+- proposer restarts other than the leader's;
+- restarts beyond round 1;
+- three or more proposers;
+- reconfiguration beyond 4 slots.
+
+The simulator and the robustness suites cover these.
 
 ### Trace validation
 

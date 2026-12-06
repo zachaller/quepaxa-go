@@ -10,18 +10,30 @@
 (* replica may decide (propose) slot k only when it knows every decision  *)
 (* through k - Alpha.                                                      *)
 (*                                                                         *)
-(* Storage is explicit: log[r] is the set of slots replica r holds         *)
-(* durably in its log, snap[r] the index covered by its snapshot (the      *)
-(* compaction floor), wm[r] its durable decided watermark.  Replicas can   *)
-(* compact, install snapshots from peers, copy slots from peers, lose     *)
-(* their disk (at most f members of any configuration), and removed        *)
-(* members can be decommissioned (storage gone forever) once the           *)
-(* decommission gate holds.                                                *)
+(* Storage is explicit.  Replica r durably holds every slot <= wm[r]     *)
+(* (its durable decided watermark; slots at or below the compaction floor *)
+(* are held in the snapshot, the others in the log) and the slots in       *)
+(* ext[r] (decided slots above wm[r] + 1, held out of order).  Replicas    *)
+(* copy slots from peers, install snapshots from peers, can lose their    *)
+(* disk (the replica is then gone for good: the implementation refuses a  *)
+(* wiped replica and it must rejoin under a new id; at most f members of  *)
+(* any configuration), and removed members can be decommissioned          *)
+(* (storage gone forever) once the decommission gate holds.  The gate     *)
+(* reads rwm[r], the highest watermark r ever reported, which (like the   *)
+(* implementation's per-peer record) is not lowered when r loses its disk.*)
+(*                                                                         *)
+(* Compaction itself is not an action: moving held slots from the log     *)
+(* into a snapshot changes nothing any replica knows, and the only thing  *)
+(* the floor restricts (which peer can serve which slot individually) is  *)
+(* relaxed here: a peer can serve any slot it holds, and a snapshot can   *)
+(* be cut at the serving peer's watermark.  This is a superset of the     *)
+(* implementation's behaviour.  The floor's other rule (no recorder state *)
+(* at or below it) is the no-amnesia rule of QuePaxa.tla.                  *)
 (*                                                                         *)
 (* Values.  Which value a durable copy holds is not tracked per copy: a   *)
 (* copy of slot k always holds the first value decided for k (chosen[k]). *)
 (* This is exact as long as SlotAgreement holds, because every copy is    *)
-(* made from a decision or from another copy; and the first time two      *)
+(* made from a decision or from another copy; the first time two          *)
 (* different values are decided for a slot, SlotAgreement is violated in  *)
 (* that very state, so TLC reports it before any copy could diverge.      *)
 (*                                                                         *)
@@ -32,8 +44,8 @@
 (*   "noAlphaWait"       a replica may decide slot k without knowing all   *)
 (*                       decisions through k - Alpha (unknown slots are    *)
 (*                       treated as non-ConfChanges)                       *)
-(*   "installTruncates"  snapshot install also deletes log entries above   *)
-(*                       the snapshot index (but keeps the watermark)      *)
+(*   "installTruncates"  snapshot install also deletes the slots the       *)
+(*                       installing replica holds above the snapshot index *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -66,29 +78,29 @@ F(C)             == (Cardinality(C) - 1) \div 2
 Max(S)           == CHOOSE x \in S : \A y \in S : y <= x
 
 VARIABLES
-    log,       \* log[r] \subseteq Slots: slots above snap[r] that r holds durably
-    snap,      \* snap[r]: index covered by r's snapshot (compaction floor)
-    wm,        \* wm[r]: r's durable decided watermark
+    wm,        \* wm[r]: durable decided watermark: r holds every slot <= wm[r]
+    ext,       \* ext[r]: slots > wm[r] + 1 that r holds (out of order)
+    rwm,       \* rwm[r]: highest watermark r ever reported (gate input)
     decom,     \* decommissioned replicas (storage gone forever)
-    lost,      \* replicas that ever lost their disk
+    lost,      \* replicas that lost their disk (gone for good)
     inst,      \* inst[k]: set of <<voters, value>> decided for slot k (ghost)
     chosen     \* chosen[k]: first value decided for slot k, Nil if none (ghost)
 
-vars == <<log, snap, wm, decom, lost, inst, chosen>>
+vars == <<wm, ext, rwm, decom, lost, inst, chosen>>
 
 TypeOK ==
-    /\ log \in [Replicas -> SUBSET Slots]
-    /\ snap \in [Replicas -> 0..MaxSlot]
     /\ wm \in [Replicas -> 0..MaxSlot]
+    /\ ext \in [Replicas -> SUBSET Slots]
+    /\ rwm \in [Replicas -> 0..MaxSlot]
     /\ decom \subseteq Replicas
     /\ lost \subseteq Replicas
     /\ inst \in [Slots -> SUBSET (AllCfgs \X Vals)]
     /\ chosen \in [Slots -> Vals \cup {Nil}]
 
 Init ==
-    /\ log = [r \in Replicas |-> {}]
-    /\ snap = [r \in Replicas |-> 0]
     /\ wm = [r \in Replicas |-> 0]
+    /\ ext = [r \in Replicas |-> {}]
+    /\ rwm = [r \in Replicas |-> 0]
     /\ decom = {}
     /\ lost = {}
     /\ inst = [k \in Slots |-> {}]
@@ -97,12 +109,11 @@ Init ==
 -----------------------------------------------------------------------------
 (* A replica's knowledge *)
 
-Alive(r) == r \notin decom
+Alive(r) == r \notin decom \cup lost
 
-(* r durably knows slot k: from its snapshot or its log.                  *)
-Known(r, k)        == k <= snap[r] \/ k \in log[r]
-KnowsThrough(r, j) == \A i \in 1..j : Known(r, i)
-Prefix(r)          == Max({j \in 0..MaxSlot : KnowsThrough(r, j)})
+(* r durably holds slot k (in its snapshot or its log).                   *)
+Known(r, k)        == k <= wm[r] \/ k \in ext[r]
+KnowsThrough(r, j) == j <= wm[r]
 
 (* config(k) computed from r's knowledge: the latest ConfChange at a slot *)
 (* <= k - Alpha, else InitConfig.  Unknown slots count as non-changes     *)
@@ -121,13 +132,24 @@ TrueCfg(k) ==
 -----------------------------------------------------------------------------
 (* Actions *)
 
-(* The durable watermark is advanced eagerly: after every step that adds  *)
-(* knowledge it becomes the longest known prefix; it is only lowered by   *)
-(* losing the disk or being decommissioned.  A lazier watermark only      *)
-(* makes the gate and compaction harder to pass, so eager is the most     *)
+(* r now holds slots S in addition to the slots <= w: the durable         *)
+(* watermark advances (eagerly) over every contiguous held slot.  A lazier *)
+(* watermark only makes the gate harder to pass, so eager is the most     *)
 (* permissive choice.                                                      *)
-PrefixP(r) == Max({j \in 0..MaxSlot : \A i \in 1..j : i <= snap'[r] \/ i \in log'[r]})
-EagerWM    == wm' = [r \in Replicas |-> IF PrefixP(r) > wm[r] THEN PrefixP(r) ELSE wm[r]]
+Hold(r, w, S) ==
+    LET top == Max({j \in w..MaxSlot : \A i \in (w + 1)..j : i \in S})
+    IN /\ wm' = [wm EXCEPT ![r] = top]
+       /\ ext' = [ext EXCEPT ![r] = {k \in S : k > top}]
+       /\ rwm' = [rwm EXCEPT ![r] = IF top > @ THEN top ELSE @]
+
+(* Replica ids are never reused: the implementation rejects a ConfChange  *)
+(* that re-adds a removed id.  Here this is a bound on the scenarios: the *)
+(* sequence of configurations (by slot) never re-adds a removed replica.  *)
+NoReAdd(ch) ==
+    LET cs     == {0} \cup {i \in Slots : ch[i].t = "C"}
+        Cfg(i) == IF i = 0 THEN InitConfig ELSE ch[i].c
+    IN \A i, j, l \in cs : i < j /\ j < l =>
+         \A x \in Cfg(i) \ Cfg(j) : x \notin Cfg(l)
 
 (* Some replica r decides value v for slot k with a majority Q of         *)
 (* config(k) as r computes it; every member of Q stores it durably.  Only *)
@@ -142,68 +164,58 @@ Decide(r, k, v) ==
     /\ ~Known(r, k)
     /\ LET C == CfgOf(r, k) IN
        /\ \A e \in inst[k] : e[1] = C => e[2] = v
-       \* scenario bound: at most one slot ever decides a ConfChange
-       /\ v.t = "C" => \A i \in Slots \ {k} : chosen[i].t # "C"
+       /\ v.t = "C" => NoReAdd([chosen EXCEPT ![k] = IF @ = Nil THEN v ELSE @])
        /\ \E Q \in MinMajorities(C) :
             /\ \A q \in Q : Alive(q) /\ ~Known(q, k)
-            /\ log' = [x \in Replicas |-> IF x \in Q THEN log[x] \cup {k} ELSE log[x]]
+            /\ LET top(q) == Max({j \in wm[q]..MaxSlot :
+                                   \A i \in (wm[q] + 1)..j : i \in ext[q] \cup {k}})
+               IN /\ wm' = [x \in Replicas |-> IF x \in Q THEN top(x) ELSE wm[x]]
+                  /\ ext' = [x \in Replicas |->
+                               IF x \in Q THEN {i \in ext[x] \cup {k} : i > top(x)}
+                               ELSE ext[x]]
+                  /\ rwm' = [x \in Replicas |->
+                               IF x \in Q /\ top(x) > rwm[x] THEN top(x) ELSE rwm[x]]
        /\ inst' = [inst EXCEPT ![k] = @ \cup {<<C, v>>}]
        /\ chosen' = [chosen EXCEPT ![k] = IF @ = Nil THEN v ELSE @]
-    /\ UNCHANGED <<snap, decom, lost>>
-    /\ EagerWM
+    /\ UNCHANGED <<decom, lost>>
 
-(* r copies a slot from a live peer that knows it (log catch-up).  Catch- *)
-(* up proceeds in log order: the slot is the first one r does not know.   *)
-(* (Out-of-order knowledge still arises from Decide, which stores at an   *)
+(* Log catch-up: r copies its first missing slot from a live peer.        *)
+(* (Out-of-order holdings still arise from Decide, which stores at an     *)
 (* arbitrary quorum.)                                                      *)
 Learn(r) ==
     /\ Alive(r)
-    /\ LET k == Prefix(r) + 1 IN
-       /\ k <= MaxSlot
-       /\ \E s \in Replicas \ {r} : Alive(s) /\ Known(s, k)
-       /\ log' = [log EXCEPT ![r] = @ \cup {k}]
-    /\ UNCHANGED <<snap, decom, lost, inst, chosen>>
-    /\ EagerWM
+    /\ wm[r] < MaxSlot
+    /\ \E s \in Replicas \ {r} : Alive(s) /\ Known(s, wm[r] + 1)
+    /\ Hold(r, wm[r], ext[r] \cup {wm[r] + 1})
+    /\ UNCHANGED <<decom, lost, inst, chosen>>
 
-(* r takes a snapshot through its watermark and truncates its log below  *)
-(* it.  (Compacting to a lower index changes no replica's knowledge, so   *)
-(* only the maximal choice is explored.)                                  *)
-Compact(r) ==
-    /\ Alive(r)
-    /\ wm[r] > snap[r]
-    /\ snap' = [snap EXCEPT ![r] = wm[r]]
-    /\ log' = [log EXCEPT ![r] = {k \in @ : k > wm[r]}]
-    /\ UNCHANGED <<wm, decom, lost, inst, chosen>>
-
-(* r installs the snapshot of live peer s.  Installation never deletes    *)
-(* log entries above the snapshot index (canary: it does).                *)
+(* r installs a snapshot from live peer s, cut at s's watermark.  It      *)
+(* keeps what it holds above the snapshot index (canary: deletes it).     *)
 Install(r) ==
     /\ Alive(r)
     /\ \E s \in Replicas \ {r} :
-         /\ Alive(s) /\ snap[s] > snap[r]
-         /\ snap' = [snap EXCEPT ![r] = snap[s]]
-         /\ log' = [log EXCEPT ![r] = IF CANARY = "installTruncates" THEN {}
-                                     ELSE {k \in @ : k > snap[s]}]
-    /\ EagerWM
+         /\ Alive(s) /\ wm[s] > wm[r]
+         /\ Hold(r, wm[s], IF CANARY = "installTruncates" THEN {} ELSE ext[r])
     /\ UNCHANGED <<decom, lost, inst, chosen>>
 
-(* r loses its disk and comes back empty.  At most f members of any       *)
-(* configuration ever lose their disk.                                     *)
+(* r loses its disk.  The implementation detects the replaced storage     *)
+(* (storage UUID) and the replica halts; it may only rejoin under a new   *)
+(* id, so here it is simply gone.  At most f members of any configuration *)
+(* lose their disk.                                                        *)
 DiskLoss(r) ==
-    /\ Alive(r) /\ r \notin lost
+    /\ Alive(r)
     /\ \A C \in AllCfgs : Cardinality((lost \cup {r}) \cap C) <= F(C)
     /\ lost' = lost \cup {r}
-    /\ log' = [log EXCEPT ![r] = {}]
-    /\ snap' = [snap EXCEPT ![r] = 0]
     /\ wm' = [wm EXCEPT ![r] = 0]
-    /\ UNCHANGED <<decom, inst, chosen>>
+    /\ ext' = [ext EXCEPT ![r] = {}]
+    /\ UNCHANGED <<rwm, decom, inst, chosen>>
 
 (* Decommission gate for a member removed by the ConfChange decided at    *)
-(* slot i: a majority of config(i + Alpha) has durable watermark          *)
-(* >= i + Alpha - 1.                                                       *)
+(* slot i (effective slot e = i + Alpha): a majority of config(e) has     *)
+(* reported a durable watermark >= e - 1.                                  *)
 Gate(i) ==
     \E M \in Majorities(TrueCfg(i + Alpha)) :
-        \A m \in M : Alive(m) /\ wm[m] >= i + Alpha - 1
+        \A m \in M : rwm[m] >= i + Alpha - 1
 
 (* A member removed by the ConfChange decided at slot i (and a member of  *)
 (* no configuration from i + Alpha on) is decommissioned: its storage is  *)
@@ -216,15 +228,13 @@ Decommission(x) ==
          /\ \A k \in (i + Alpha)..(MaxSlot + Alpha) : x \notin TrueCfg(k)
          /\ Gate(i) \/ CANARY = "earlyDecommission"
     /\ decom' = decom \cup {x}
-    /\ log' = [log EXCEPT ![x] = {}]
-    /\ snap' = [snap EXCEPT ![x] = 0]
     /\ wm' = [wm EXCEPT ![x] = 0]
-    /\ UNCHANGED <<lost, inst, chosen>>
+    /\ ext' = [ext EXCEPT ![x] = {}]
+    /\ UNCHANGED <<rwm, lost, inst, chosen>>
 
 Next ==
     \/ \E r \in Replicas, k \in Slots, v \in Vals : Decide(r, k, v)
-    \/ \E r \in Replicas : \/ Learn(r) \/ Compact(r) \/ Install(r)
-                           \/ DiskLoss(r) \/ Decommission(r)
+    \/ \E r \in Replicas : Learn(r) \/ Install(r) \/ DiskLoss(r) \/ Decommission(r)
 
 Spec == Init /\ [][Next]_vars
 
@@ -242,21 +252,18 @@ SlotAgreement ==
     \A k \in Slots : \A e1, e2 \in inst[k] : e1[2] = e2[2]
 
 (* Every decided slot is still durably held, in a log or a snapshot, by  *)
-(* some replica that has not been decommissioned.                         *)
+(* some replica that is neither decommissioned nor lost.                  *)
 Recoverability ==
     \A k \in Slots :
         chosen[k] # Nil => \E r \in Replicas : Alive(r) /\ Known(r, k)
 
-(* The durable watermark never claims a slot the replica does not hold.   *)
-WatermarkOK ==
-    \A r \in Replicas : Alive(r) => KnowsThrough(r, wm[r])
-
-(* Only decided slots are held; logs hold nothing at or below the floor;  *)
-(* decommissioned replicas hold nothing.                                   *)
+(* Only decided slots are held; gone replicas hold nothing; the reported *)
+(* watermark of a live replica is its durable watermark.                  *)
 StorageOK ==
-    /\ \A r \in Replicas : \A k \in log[r] : k > snap[r] /\ chosen[k] # Nil
-    /\ \A r \in Replicas : \A k \in 1..snap[r] : chosen[k] # Nil
-    /\ \A r \in decom : log[r] = {} /\ snap[r] = 0 /\ wm[r] = 0
+    /\ \A r \in Replicas : \A k \in Slots : Known(r, k) => chosen[k] # Nil
+    /\ \A r \in Replicas : \A k \in ext[r] : k > wm[r] + 1
+    /\ \A r \in decom \cup lost : wm[r] = 0 /\ ext[r] = {}
+    /\ \A r \in Replicas : Alive(r) => rwm[r] = wm[r]
 
 (* Replicas that are voters of every configuration play identical roles  *)
 (* (no constant distinguishes them), so permuting them is a symmetry.     *)

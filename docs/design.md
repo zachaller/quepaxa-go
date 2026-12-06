@@ -88,9 +88,12 @@ slot. Three rules prevent this:
    for example after a `Compacted` reply, and that re-proposal must not use
    `H` again.
 
-The fast-path check requires one identical *proposal ID* across the quorum,
-not just priority `H`. This is the canary `NoSameIDFastPath`, and the TLA+
-spec refutes it.
+The fast-path check also requires one identical *proposal ID* across the
+quorum, not just priority `H`. This is defence in depth, not a separate
+safety rule. While the fence holds, a slot never has two `H` proposals (the
+TLA+ invariant `UniqueH`), so the same-ID check is implied. TLC confirms that
+removing it alone does not break agreement. It matters only if the fence
+fails, and that bug (canary `secondH`) breaks agreement by itself.
 
 ### 3.2 The `Ready` contract
 
