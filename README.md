@@ -115,6 +115,7 @@ make sim SEEDS=1000
 make robustness   # Porcupine linearizability, in-process cluster under faults
 make e2e          # multi-process chaos: SIGKILL, SIGSTOP, partitions, failpoints
 make tla          # TLC model checking of the protocol and reconfiguration specs
+make tla-trace    # simulator traces of the Go code checked against the TLA+ spec
 make fuzz-smoke
 make bench
 ```
@@ -134,4 +135,6 @@ The layers:
 - **Multi-process chaos.** The same checks against OS processes, with
   build-tagged failpoints.
 - **TLA+.** A single-slot spec with crash recovery and the fence, and a
-  reconfiguration spec, each with canary models TLC must refute.
+  reconfiguration spec, each with canary models TLC must refute. Trace
+  validation checks simulator traces of the Go code against the spec's
+  operators.
