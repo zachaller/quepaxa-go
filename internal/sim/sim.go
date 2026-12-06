@@ -414,6 +414,17 @@ func (s *Sim) send(m qpb.Message) {
 			s.violate("replica %d sent %s carrying incarnation %d before it was durable (%d)", m.From, m.Type, m.Incarnation, r.hs.Incarnation)
 		}
 		s.inc[m.From] = max(s.inc[m.From], m.Incarnation)
+		if m.Type == qpb.MsgRecord && m.Proposal.Priority == qpb.MaxPriority && m.Step == qpb.FirstStep && m.Proposal.ID.Replica == m.From && m.Slot > r.hs.Fence && s.p.Knobs == nil {
+			s.violate("replica %d sent an H Record for slot %d above its durable fence %d", m.From, m.Slot, r.hs.Fence)
+		}
+	}
+	// Checked on the wire: a Record queued for after a sync that never
+	// happened (crash) was never sent.
+	if m.Type == qpb.MsgRecord && m.Proposal.Priority == qpb.MaxPriority {
+		if prev, ok := s.hProps[m.Slot]; ok && prev != m.Proposal.ID {
+			s.violate("FENCE: two different H proposals in slot %d: %s and %s", m.Slot, prev, m.Proposal.ID)
+		}
+		s.hProps[m.Slot] = m.Proposal.ID
 	}
 	b := qpb.MarshalMessage(&m)
 	if s.chaos {
@@ -499,6 +510,9 @@ func (s *Sim) finalChecks() {
 		// stayed up must be applied.
 		if o.at > healAt+500 && o.at < stopAt && !ref.app.Ops[id] {
 			if r := s.reps[o.origin]; r.up && r.rn.Incarnation() == o.batch.Incarnation {
+				st := r.rn.Status()
+				s.logf("origin replica status: %+v", st)
+				s.logf("reference replica status: %+v", ref.rn.Status())
 				s.violate("liveness: op %d submitted at %dms to replica %d after healing was never applied", id, o.at, o.origin)
 				return
 			}

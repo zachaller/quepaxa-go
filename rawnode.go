@@ -76,6 +76,9 @@ type RawNode struct {
 	props     map[uint64]*proposer
 	propSeq   uint64
 	lastHSlot uint64 // highest slot this incarnation proposed H in
+	// Driving the log to a pending configuration's effective slot.
+	confDriveSince  uint64 // tick of the last observed progress
+	confDriveCommit uint64 // commit index at confDriveSince
 	// decidedElsewhere: every slot <= it is known to be decided (a peer
 	// reported it compacted) even if we have not learned the decision yet.
 	decidedElsewhere uint64
@@ -295,6 +298,14 @@ func (rn *RawNode) Step(m qpb.Message) error {
 		p.lastHeard = rn.now
 		if m.Commit > p.commit {
 			p.commit = m.Commit
+		}
+		// A lagging replica that is not in our newest configuration (for
+		// example, one removed while it was behind) gets no heartbeats from
+		// us, and so might never learn that it lags. Answer it.
+		if m.Commit < rn.durableCommit && !rn.confs.empty() && rn.now >= p.lastSent+uint64(rn.cfg.HeartbeatTicks) {
+			if _, member := rn.confs.latest().Member(m.From); !member {
+				rn.send(qpb.Message{Type: qpb.MsgHeartbeat, To: m.From}, false)
+			}
 		}
 	}
 	switch m.Type {

@@ -45,6 +45,10 @@ func (h *confHistory) at(k uint64) *qpb.Config {
 // latest returns the newest decided configuration (possibly not yet effective).
 func (h *confHistory) latest() *qpb.Config { return &h.entries[len(h.entries)-1].Config }
 
+// latestEffective returns the first slot governed by the newest decided
+// configuration.
+func (h *confHistory) latestEffective() uint64 { return h.entries[len(h.entries)-1].Effective }
+
 func (h *confHistory) alpha() uint64 { return h.entries[0].Config.Params.Alpha }
 
 // Errors returned for rejected configuration changes.

@@ -381,13 +381,6 @@ func (s *Sim) onTrace(r *replica, e quepaxa.TraceEvent) {
 		}
 	case quepaxa.TraceFastPath:
 		s.stats.FastPath++
-	case quepaxa.TraceSendRecord:
-		if e.Proposal.Priority == qpb.MaxPriority {
-			if prev, ok := s.hProps[e.Slot]; ok && prev != e.Proposal.ID {
-				s.violate("FENCE: two different H proposals in slot %d: %s and %s", e.Slot, prev, e.Proposal.ID)
-			}
-			s.hProps[e.Slot] = e.Proposal.ID
-		}
 	case quepaxa.TraceRecord:
 		b, a := e.Before, e.After
 		switch {

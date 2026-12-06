@@ -271,6 +271,22 @@ func (rn *RawNode) maybePropose() {
 		rn.forwardIdle(k)
 		break
 	}
+
+	// 3. A decided configuration change takes effect α slots later, and a
+	// removed member only becomes safe to decommission once the log is
+	// there. Without client traffic, drive the log forward with no-op
+	// slots, hedged like work: the slot leader at once, the replica at
+	// effective position j after j·Δ ticks without progress.
+	if target := rn.confs.latestEffective(); target > rn.commit+1 && !rn.hasIdleWork() {
+		if rn.commit != rn.confDriveCommit {
+			rn.confDriveCommit, rn.confDriveSince = rn.commit, rn.now
+		}
+		if k, ok := rn.nextFreeSlot(); ok && k < target {
+			if pos := rn.effPos(k); pos >= 0 && rn.now >= rn.confDriveSince+uint64(pos)*delta {
+				rn.startProposer(k, qpb.Value{})
+			}
+		}
+	}
 }
 
 // forwardIdle forwards idle own batches to the effective leader of slot k.

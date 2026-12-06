@@ -92,7 +92,7 @@ func parseSegmentName(name string) (uint64, bool) {
 		return 0, false
 	}
 	for _, c := range []byte(hex) {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return 0, false
 		}
 	}
