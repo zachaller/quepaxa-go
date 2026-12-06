@@ -1,0 +1,117 @@
+# The leader is unreachable. The follower's batch is forwarded, then after the
+# hedging delay (position 1 x 6 ticks) the follower proposes it itself, with a
+# random priority. Replica 1 never answers, so the slot is decided by 2 and 3
+# on the slow path (round 1, phases 0-2).
+
+add-nodes n=3
+----
+added 3 nodes: voters=[1 2 3] order=[1 2 3]
+
+stabilize
+----
+> 1 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 2 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 3 handling Ready
+  HardState inc=1 fence=0 floor=0
+
+propose id=2 data=x
+----
+proposed b2.1.1
+
+stabilize 2 3
+----
+> 2 handling Ready
+  Msg 2->1 Forward b2.1.1 commit=0
+
+tick 2 3 n=5
+----
+ok
+
+stabilize 2 3
+----
+ok
+
+tick 2 3 n=1
+----
+ok
+
+stabilize 2 3
+----
+> 2 handling Ready
+  Recorder slot=1 step=4 first=<6299615370196405409,2.1.1,[b2.1.1/1]> agg=<6299615370196405409,2.1.1,[b2.1.1/1]> prev=nil
+  Msg 2->1 Record slot=1 step=4 <8984359997308666993,2.1.1,[b2.1.1/1]> commit=0
+  Msg 2->3 Record slot=1 step=4 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+2->3 Record slot=1 step=4 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+> 3 handling Ready
+  Recorder slot=1 step=4 first=<11207483539685730602,2.1.1,[b2.1.1/1]> agg=<11207483539685730602,2.1.1,[b2.1.1/1]> prev=nil
+  MsgAfterSync 3->2 RecordReply slot=1 req=4 step=4 first=<11207483539685730602,2.1.1,noop> prev=nil commit=0
+3->2 RecordReply slot=1 req=4 step=4 first=<11207483539685730602,2.1.1,noop> prev=nil commit=0
+> 2 handling Ready
+  Recorder slot=1 step=5 first=<11207483539685730602,2.1.1,[b2.1.1/1]> agg=<11207483539685730602,2.1.1,[b2.1.1/1]> prev=<6299615370196405409,2.1.1,[b2.1.1/1]>
+  Msg 2->1 Record slot=1 step=5 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+  Msg 2->3 Record slot=1 step=5 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+2->3 Record slot=1 step=5 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+> 3 handling Ready
+  Recorder slot=1 step=5 first=<11207483539685730602,2.1.1,[b2.1.1/1]> agg=<11207483539685730602,2.1.1,[b2.1.1/1]> prev=<11207483539685730602,2.1.1,[b2.1.1/1]>
+  MsgAfterSync 3->2 RecordReply slot=1 req=5 step=5 first=<11207483539685730602,2.1.1,noop> prev=<11207483539685730602,2.1.1,noop> commit=0
+3->2 RecordReply slot=1 req=5 step=5 first=<11207483539685730602,2.1.1,noop> prev=<11207483539685730602,2.1.1,noop> commit=0
+> 2 handling Ready
+  Recorder slot=1 step=6 first=<11207483539685730602,2.1.1,[b2.1.1/1]> agg=<11207483539685730602,2.1.1,[b2.1.1/1]> prev=<11207483539685730602,2.1.1,[b2.1.1/1]>
+  Msg 2->1 Record slot=1 step=6 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+  Msg 2->3 Record slot=1 step=6 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+2->3 Record slot=1 step=6 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+> 3 handling Ready
+  Recorder slot=1 step=6 first=<11207483539685730602,2.1.1,[b2.1.1/1]> agg=<11207483539685730602,2.1.1,[b2.1.1/1]> prev=<11207483539685730602,2.1.1,[b2.1.1/1]>
+  MsgAfterSync 3->2 RecordReply slot=1 req=6 step=6 first=<11207483539685730602,2.1.1,noop> prev=<11207483539685730602,2.1.1,noop> commit=0
+3->2 RecordReply slot=1 req=6 step=6 first=<11207483539685730602,2.1.1,noop> prev=<11207483539685730602,2.1.1,noop> commit=0
+> 2 handling Ready
+  Decision slot=1 [b2.1.1/1]
+  Committed slot=1 b2.1.1[0] Normal "x"
+  CommitIndex 1
+  Msg 2->1 Decide 1:[b2.1.1/1] commit=0
+  Msg 2->3 Decide 1:[b2.1.1/1] commit=0
+2->3 Decide 1:[b2.1.1/1] commit=0
+> 3 handling Ready
+  Decision slot=1 [b2.1.1/1]
+  Committed slot=1 b2.1.1[0] Normal "x"
+  CommitIndex 1
+
+log id=2
+----
+x
+
+log id=3
+----
+x
+
+# Replica 1 catches up from its peers' watermarks once it hears from them.
+drop from=2 to=1
+----
+dropped: 2->1 Forward b2.1.1 commit=0
+dropped: 2->1 Record slot=1 step=4 <8984359997308666993,2.1.1,[b2.1.1/1]> commit=0
+dropped: 2->1 Record slot=1 step=5 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+dropped: 2->1 Record slot=1 step=6 <11207483539685730602,2.1.1,[b2.1.1/1]> commit=0
+dropped: 2->1 Decide 1:[b2.1.1/1] commit=0
+
+drop from=3 to=1
+----
+ok
+
+run n=10
+----
+> 1 handling Ready
+  Msg 1->2 Fetch [1,1] commit=0
+1->2 Fetch [1,1] commit=0
+> 2 handling Ready
+  Msg 2->1 Decide 1:[b2.1.1/1] commit=1
+2->1 Decide 1:[b2.1.1/1] commit=1
+> 1 handling Ready
+  Decision slot=1 [b2.1.1/1]
+  Committed slot=1 b2.1.1[0] Normal "x"
+  CommitIndex 1
+
+log id=1
+----
+x

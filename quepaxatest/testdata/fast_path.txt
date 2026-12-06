@@ -1,0 +1,75 @@
+# The leader of a slot decides in one round trip using the top priority H.
+# Its first Ready persists the new incarnation; nothing is proposed before.
+
+add-nodes n=3
+----
+added 3 nodes: voters=[1 2 3] order=[1 2 3]
+
+stabilize
+----
+> 1 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 2 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 3 handling Ready
+  HardState inc=1 fence=0 floor=0
+
+propose id=1 data=a
+----
+proposed b1.1.1
+
+# The H Records wait in MessagesAfterSync until the fence covering slot 1 is durable.
+process-ready 1
+----
+> 1 handling Ready
+  HardState inc=1 fence=129 floor=0
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+  MsgAfterSync 1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+
+deliver-msgs 2 3
+----
+1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+
+process-ready 2 3
+----
+> 2 handling Ready
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+> 3 handling Ready
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+
+# Replies from 2 and 3 form a quorum with priority H and the same ID: fast path.
+deliver-msgs 1
+----
+2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+3->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+
+stabilize
+----
+> 1 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] Normal "a"
+  CommitIndex 1
+  Msg 1->2 Decide 1:[b1.1.1/1] commit=0
+  Msg 1->3 Decide 1:[b1.1.1/1] commit=0
+1->2 Decide 1:[b1.1.1/1] commit=0
+1->3 Decide 1:[b1.1.1/1] commit=0
+> 2 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] Normal "a"
+  CommitIndex 1
+> 3 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] Normal "a"
+  CommitIndex 1
+
+log id=3
+----
+a
+
+status id=1
+----
+id=1 inc=1 commit=1 durable=1 applied=1 floor=0 fence=129 leader=1 config=voters=[1 2 3] order=[1 2 3]

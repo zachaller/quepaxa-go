@@ -1,0 +1,173 @@
+# A replica that misses decisions below its peers' floor catches up with a
+# snapshot, then with individual decisions above it.
+
+add-nodes n=3
+----
+added 3 nodes: voters=[1 2 3] order=[1 2 3]
+
+stabilize
+----
+> 1 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 2 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 3 handling Ready
+  HardState inc=1 fence=0 floor=0
+
+crash id=3
+----
+crashed 3
+
+propose id=1 data=a
+----
+proposed b1.1.1
+
+stabilize 1 2
+----
+> 1 handling Ready
+  HardState inc=1 fence=129 floor=0
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+  MsgAfterSync 1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+> 2 handling Ready
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] Normal "a"
+  CommitIndex 1
+  Msg 1->2 Decide 1:[b1.1.1/1] commit=0
+  Msg 1->3 Decide 1:[b1.1.1/1] commit=0
+1->2 Decide 1:[b1.1.1/1] commit=0
+> 2 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] Normal "a"
+  CommitIndex 1
+
+propose id=1 data=b
+----
+proposed b1.1.2
+
+stabilize 1 2
+----
+> 1 handling Ready
+  Recorder slot=2 step=4 first=<H,1.1.2,[b1.1.2/1]> agg=<H,1.1.2,[b1.1.2/1]> prev=nil
+  Msg 1->2 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+  Msg 1->3 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+1->2 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+> 2 handling Ready
+  Recorder slot=2 step=4 first=<H,1.1.2,[b1.1.2/1]> agg=<H,1.1.2,[b1.1.2/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+2->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+> 1 handling Ready
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=2 b1.1.2[0] Normal "b"
+  CommitIndex 2
+  Msg 1->2 Decide 2:[b1.1.2/1] commit=1
+  Msg 1->3 Decide 2:[b1.1.2/1] commit=1
+1->2 Decide 2:[b1.1.2/1] commit=1
+> 2 handling Ready
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=2 b1.1.2[0] Normal "b"
+  CommitIndex 2
+
+compact id=1
+----
+compacting 1 at 2
+
+compact id=2
+----
+compacting 2 at 2
+
+stabilize 1 2
+----
+> 1 handling Ready
+  HardState inc=1 fence=129 floor=2
+  Snapshot index=2 install=false
+  CommitIndex 2
+> 2 handling Ready
+  HardState inc=1 fence=0 floor=2
+  Snapshot index=2 install=false
+  CommitIndex 2
+
+propose id=1 data=c
+----
+proposed b1.1.3
+
+stabilize 1 2
+----
+> 1 handling Ready
+  Recorder slot=3 step=4 first=<H,1.1.3,[b1.1.3/1]> agg=<H,1.1.3,[b1.1.3/1]> prev=nil
+  Msg 1->2 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+  Msg 1->3 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+1->2 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+> 2 handling Ready
+  Recorder slot=3 step=4 first=<H,1.1.3,[b1.1.3/1]> agg=<H,1.1.3,[b1.1.3/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+2->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+> 1 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Committed slot=3 b1.1.3[0] Normal "c"
+  CommitIndex 3
+  Msg 1->2 Decide 3:[b1.1.3/1] commit=2
+  Msg 1->3 Decide 3:[b1.1.3/1] commit=2
+1->2 Decide 3:[b1.1.3/1] commit=2
+> 2 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Committed slot=3 b1.1.3[0] Normal "c"
+  CommitIndex 3
+
+drop from=1 to=3
+----
+dropped: 1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+dropped: 1->3 Decide 1:[b1.1.1/1] commit=0
+dropped: 1->3 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+dropped: 1->3 Decide 2:[b1.1.2/1] commit=1
+dropped: 1->3 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+dropped: 1->3 Decide 3:[b1.1.3/1] commit=2
+
+drop from=2 to=3
+----
+ok
+
+restart id=3
+----
+restarted 3 incarnation=2
+
+stabilize
+----
+> 3 handling Ready
+  HardState inc=2 fence=0 floor=0
+
+run n=14
+----
+> 3 handling Ready
+  Msg 3->1 Fetch [1,3] commit=0
+3->1 Fetch [1,3] commit=0
+> 1 handling Ready
+  Msg 1->3 Snapshot index=2 commit=3
+1->3 Snapshot index=2 commit=3
+> 3 handling Ready
+  HardState inc=2 fence=0 floor=2
+  Snapshot index=2 install=true
+  CommitIndex 2
+> 3 handling Ready
+  Msg 3->1 Fetch [3,3] commit=2
+3->1 Fetch [3,3] commit=2
+> 1 handling Ready
+  Msg 1->3 Decide 3:[b1.1.3/1] commit=3
+1->3 Decide 3:[b1.1.3/1] commit=3
+> 3 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Committed slot=3 b1.1.3[0] Normal "c"
+  CommitIndex 3
+
+log id=3
+----
+a b c
+
+status id=3
+----
+id=3 inc=2 commit=3 durable=3 applied=3 floor=2 fence=0 leader=1 config=voters=[1 2 3] order=[1 2 3]

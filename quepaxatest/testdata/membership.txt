@@ -1,0 +1,345 @@
+# Add a learner, promote it, remove an old voter. Changes take effect alpha
+# slots after the slot they are decided in.
+
+add-nodes n=3 alpha=2
+----
+added 3 nodes: voters=[1 2 3] order=[1 2 3]
+
+stabilize
+----
+> 1 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 2 handling Ready
+  HardState inc=1 fence=0 floor=0
+> 3 handling Ready
+  HardState inc=1 fence=0 floor=0
+
+add-learner id=4 via=1
+----
+started learner 4; proposed AddLearner at 1
+
+stabilize
+----
+> 1 handling Ready
+  HardState inc=1 fence=129 floor=0
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+  MsgAfterSync 1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+> 4 handling Ready
+  HardState inc=1 fence=0 floor=0
+1->2 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+1->3 Record slot=1 step=4 <H,1.1.1,[b1.1.1/1]> commit=0
+> 2 handling Ready
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+> 3 handling Ready
+  Recorder slot=1 step=4 first=<H,1.1.1,[b1.1.1/1]> agg=<H,1.1.1,[b1.1.1/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+2->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+3->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  CommitIndex 1
+  Msg 1->2 Decide 1:[b1.1.1/1] commit=0
+  Msg 1->3 Decide 1:[b1.1.1/1] commit=0
+1->2 Decide 1:[b1.1.1/1] commit=0
+1->3 Decide 1:[b1.1.1/1] commit=0
+> 2 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  CommitIndex 1
+> 3 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  CommitIndex 1
+
+tick n=3
+----
+ok
+
+stabilize
+----
+> 4 handling Ready
+  Msg 4->1 Fetch [0,1] commit=0
+4->1 Fetch [0,1] commit=0
+> 1 handling Ready
+  Msg 1->4 Snapshot index=0 commit=1
+1->4 Snapshot index=0 commit=1
+> 4 handling Ready
+  Snapshot index=0 install=true
+  CommitIndex 0
+
+status id=4
+----
+id=4 inc=1 commit=0 durable=0 applied=0 floor=0 fence=0 leader=1 config=voters=[1 2 3] order=[1 2 3]
+
+propose-conf-change id=1 type=promote target=4
+----
+proposed Promote b1.1.2
+
+stabilize
+----
+> 1 handling Ready
+  Recorder slot=2 step=4 first=<H,1.1.2,[b1.1.2/1]> agg=<H,1.1.2,[b1.1.2/1]> prev=nil
+  Msg 1->2 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+  Msg 1->3 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+1->2 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+1->3 Record slot=2 step=4 <H,1.1.2,[b1.1.2/1]> commit=1
+> 2 handling Ready
+  Recorder slot=2 step=4 first=<H,1.1.2,[b1.1.2/1]> agg=<H,1.1.2,[b1.1.2/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+> 3 handling Ready
+  Recorder slot=2 step=4 first=<H,1.1.2,[b1.1.2/1]> agg=<H,1.1.2,[b1.1.2/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+2->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+3->1 RecordReply slot=2 req=4 step=4 first=<H,1.1.2,noop> prev=nil commit=1
+> 1 handling Ready
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=2 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=4
+  CommitIndex 2
+  Msg 1->2 Decide 2:[b1.1.2/1] commit=1
+  Msg 1->3 Decide 2:[b1.1.2/1] commit=1
+1->2 Decide 2:[b1.1.2/1] commit=1
+1->3 Decide 2:[b1.1.2/1] commit=1
+> 2 handling Ready
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=2 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=4
+  CommitIndex 2
+> 3 handling Ready
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=2 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=4
+  CommitIndex 2
+
+propose id=1 data=a
+----
+proposed b1.1.3
+
+propose id=1 data=b
+----
+proposed b1.1.4
+
+stabilize
+----
+> 1 handling Ready
+  Recorder slot=3 step=4 first=<H,1.1.3,[b1.1.3/1]> agg=<H,1.1.3,[b1.1.3/1]> prev=nil
+  Recorder slot=4 step=4 first=<H,1.1.4,[b1.1.4/1]> agg=<H,1.1.4,[b1.1.4/1]> prev=nil
+  Msg 1->2 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+  Msg 1->3 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+  Msg 1->2 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+  Msg 1->3 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+  Msg 1->4 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+1->2 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+1->2 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+1->3 Record slot=3 step=4 <H,1.1.3,[b1.1.3/1]> commit=2
+1->3 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+1->4 Record slot=4 step=4 <H,1.1.4,[b1.1.4/1]> commit=2
+> 2 handling Ready
+  Recorder slot=3 step=4 first=<H,1.1.3,[b1.1.3/1]> agg=<H,1.1.3,[b1.1.3/1]> prev=nil
+  Recorder slot=4 step=4 first=<H,1.1.4,[b1.1.4/1]> agg=<H,1.1.4,[b1.1.4/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+  MsgAfterSync 2->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=2
+> 3 handling Ready
+  Recorder slot=3 step=4 first=<H,1.1.3,[b1.1.3/1]> agg=<H,1.1.3,[b1.1.3/1]> prev=nil
+  Recorder slot=4 step=4 first=<H,1.1.4,[b1.1.4/1]> agg=<H,1.1.4,[b1.1.4/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+  MsgAfterSync 3->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=2
+> 4 handling Ready
+  Recorder slot=4 step=4 first=<H,1.1.4,[b1.1.4/1]> agg=<H,1.1.4,[b1.1.4/1]> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=0
+2->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+2->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=2
+3->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
+3->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=2
+4->1 RecordReply slot=4 req=4 step=4 first=<H,1.1.4,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Decision slot=4 [b1.1.4/1]
+  Committed slot=3 b1.1.3[0] Normal "a"
+  Committed slot=4 b1.1.4[0] Normal "b"
+  CommitIndex 4
+  Msg 1->2 Decide 3:[b1.1.3/1] commit=2
+  Msg 1->3 Decide 3:[b1.1.3/1] commit=2
+  Msg 1->4 Decide 3:[b1.1.3/1] commit=2
+  Msg 1->2 Decide 4:[b1.1.4/1] commit=2
+  Msg 1->3 Decide 4:[b1.1.4/1] commit=2
+  Msg 1->4 Decide 4:[b1.1.4/1] commit=2
+1->2 Decide 3:[b1.1.3/1] commit=2
+1->2 Decide 4:[b1.1.4/1] commit=2
+1->3 Decide 3:[b1.1.3/1] commit=2
+1->3 Decide 4:[b1.1.4/1] commit=2
+1->4 Decide 3:[b1.1.3/1] commit=2
+1->4 Decide 4:[b1.1.4/1] commit=2
+> 2 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Decision slot=4 [b1.1.4/1]
+  Committed slot=3 b1.1.3[0] Normal "a"
+  Committed slot=4 b1.1.4[0] Normal "b"
+  CommitIndex 4
+> 3 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Decision slot=4 [b1.1.4/1]
+  Committed slot=3 b1.1.3[0] Normal "a"
+  Committed slot=4 b1.1.4[0] Normal "b"
+  CommitIndex 4
+> 4 handling Ready
+  Decision slot=3 [b1.1.3/1]
+  Decision slot=4 [b1.1.4/1]
+
+status id=1
+----
+id=1 inc=1 commit=4 durable=4 applied=4 floor=0 fence=129 leader=1 config=voters=[1 2 3 4] order=[1 2 3 4]
+
+propose-conf-change id=1 type=remove target=3
+----
+proposed Remove b1.1.5
+
+stabilize
+----
+> 1 handling Ready
+  Recorder slot=5 step=4 first=<H,1.1.5,[b1.1.5/1]> agg=<H,1.1.5,[b1.1.5/1]> prev=nil
+  Msg 1->2 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+  Msg 1->3 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+  Msg 1->4 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+1->2 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+1->3 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+1->4 Record slot=5 step=4 <H,1.1.5,[b1.1.5/1]> commit=4
+> 2 handling Ready
+  Recorder slot=5 step=4 first=<H,1.1.5,[b1.1.5/1]> agg=<H,1.1.5,[b1.1.5/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=4
+> 3 handling Ready
+  Recorder slot=5 step=4 first=<H,1.1.5,[b1.1.5/1]> agg=<H,1.1.5,[b1.1.5/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=4
+> 4 handling Ready
+  Recorder slot=5 step=4 first=<H,1.1.5,[b1.1.5/1]> agg=<H,1.1.5,[b1.1.5/1]> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=0
+2->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=4
+3->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=4
+4->1 RecordReply slot=5 req=4 step=4 first=<H,1.1.5,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=5 [b1.1.5/1]
+  Committed slot=5 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=7
+  CommitIndex 5
+  Msg 1->2 Decide 5:[b1.1.5/1] commit=4
+  Msg 1->3 Decide 5:[b1.1.5/1] commit=4
+  Msg 1->4 Decide 5:[b1.1.5/1] commit=4
+1->2 Decide 5:[b1.1.5/1] commit=4
+1->3 Decide 5:[b1.1.5/1] commit=4
+1->4 Decide 5:[b1.1.5/1] commit=4
+> 2 handling Ready
+  Decision slot=5 [b1.1.5/1]
+  Committed slot=5 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=7
+  CommitIndex 5
+> 3 handling Ready
+  Decision slot=5 [b1.1.5/1]
+  Committed slot=5 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=7
+  CommitIndex 5
+> 4 handling Ready
+  Decision slot=5 [b1.1.5/1]
+
+safe-to-decommission id=1 target=3
+----
+false
+
+propose id=1 data=c
+----
+proposed b1.1.6
+
+propose id=1 data=d
+----
+proposed b1.1.7
+
+stabilize
+----
+> 1 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.6/1]> agg=<H,1.1.6,[b1.1.6/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b1.1.7/1]> agg=<H,1.1.7,[b1.1.7/1]> prev=nil
+  Msg 1->2 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+  Msg 1->3 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+  Msg 1->4 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+  Msg 1->2 Record slot=7 step=4 <H,1.1.7,[b1.1.7/1]> commit=5
+  Msg 1->4 Record slot=7 step=4 <H,1.1.7,[b1.1.7/1]> commit=5
+1->2 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+1->2 Record slot=7 step=4 <H,1.1.7,[b1.1.7/1]> commit=5
+1->3 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+1->4 Record slot=6 step=4 <H,1.1.6,[b1.1.6/1]> commit=5
+1->4 Record slot=7 step=4 <H,1.1.7,[b1.1.7/1]> commit=5
+> 2 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.6/1]> agg=<H,1.1.6,[b1.1.6/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b1.1.7/1]> agg=<H,1.1.7,[b1.1.7/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+  MsgAfterSync 2->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+> 3 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.6/1]> agg=<H,1.1.6,[b1.1.6/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+> 4 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.6/1]> agg=<H,1.1.6,[b1.1.6/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b1.1.7/1]> agg=<H,1.1.7,[b1.1.7/1]> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=0
+  MsgAfterSync 4->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=0
+2->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+2->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+3->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+4->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=0
+4->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=7 [b1.1.7/1]
+  Decision slot=6 [b1.1.6/1]
+  Committed slot=6 b1.1.6[0] Normal "c"
+  Committed slot=7 b1.1.7[0] Normal "d"
+  CommitIndex 7
+  Msg 1->2 Decide 7:[b1.1.7/1] commit=5
+  Msg 1->4 Decide 7:[b1.1.7/1] commit=5
+  Msg 1->2 Decide 6:[b1.1.6/1] commit=5
+  Msg 1->3 Decide 6:[b1.1.6/1] commit=5
+  Msg 1->4 Decide 6:[b1.1.6/1] commit=5
+1->2 Decide 7:[b1.1.7/1] commit=5
+1->2 Decide 6:[b1.1.6/1] commit=5
+1->3 Decide 6:[b1.1.6/1] commit=5
+1->4 Decide 7:[b1.1.7/1] commit=5
+1->4 Decide 6:[b1.1.6/1] commit=5
+> 2 handling Ready
+  Decision slot=7 [b1.1.7/1]
+  Decision slot=6 [b1.1.6/1]
+  Committed slot=6 b1.1.6[0] Normal "c"
+  Committed slot=7 b1.1.7[0] Normal "d"
+  CommitIndex 7
+> 3 handling Ready
+  Decision slot=6 [b1.1.6/1]
+  Committed slot=6 b1.1.6[0] Normal "c"
+  CommitIndex 6
+> 4 handling Ready
+  Decision slot=7 [b1.1.7/1]
+  Decision slot=6 [b1.1.6/1]
+
+run n=10
+----
+> 4 handling Ready
+  Msg 4->1 Fetch [1,7] commit=0
+4->1 Fetch [1,7] commit=0
+> 1 handling Ready
+  Msg 1->4 Decide 1:[b1.1.1/1] 2:[b1.1.2/1] 3:[b1.1.3/1] 4:[b1.1.4/1] 5:[b1.1.5/1] 6:[b1.1.6/1] 7:[b1.1.7/1] commit=7
+1->4 Decide 1:[b1.1.1/1] 2:[b1.1.2/1] 3:[b1.1.3/1] 4:[b1.1.4/1] 5:[b1.1.5/1] 6:[b1.1.6/1] 7:[b1.1.7/1] commit=7
+> 4 handling Ready
+  Decision slot=1 [b1.1.1/1]
+  Decision slot=2 [b1.1.2/1]
+  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  Committed slot=2 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=4
+  Committed slot=3 b1.1.3[0] Normal "a"
+  Committed slot=4 b1.1.4[0] Normal "b"
+  Committed slot=5 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=7
+  Committed slot=6 b1.1.6[0] Normal "c"
+  Committed slot=7 b1.1.7[0] Normal "d"
+  CommitIndex 7
+
+status id=1
+----
+id=1 inc=1 commit=7 durable=7 applied=7 floor=0 fence=129 leader=1 config=voters=[1 2 4] order=[1 2 4]
+
+safe-to-decommission id=1 target=3
+----
+true
+
+log id=4
+----
+a b c d

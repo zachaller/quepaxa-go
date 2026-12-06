@@ -1,0 +1,4 @@
+github.com/cockroachdb/datadriven v1.0.3 h1:7oz4YTJ5V9S6XKulyVG0cn+JIhDG+RoUcKsfcdGWqIA=
+github.com/cockroachdb/datadriven v1.0.3/go.mod h1:jsaKMvD3RBCATk1/jbUZM8C9idWBJME9+VRZ5+Liq1g=
+github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
