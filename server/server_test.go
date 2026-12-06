@@ -184,6 +184,13 @@ func TestReplaceMember(t *testing.T) {
 	if _, err := c.AddLearner(ctx, 4, m4.peerAddr); err != nil {
 		t.Fatal(err)
 	}
+	// A learner that is not running cannot be promoted.
+	pctx, pcancel := context.WithTimeout(ctx, time.Second)
+	_, err := c.Promote(pctx, 4)
+	pcancel()
+	if err == nil || !strings.Contains(err.Error(), "learner_not_ready") {
+		t.Fatalf("promoting a learner that never started: %v", err)
+	}
 	m4.start(t, nil, initial, ln)
 	ms = append(ms, m4)
 	waitFor(t, func() bool {

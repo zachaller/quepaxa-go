@@ -12,7 +12,7 @@
 //	status                        (status of every endpoint)
 //	members
 //	member add-learner ID PEER-ADDR
-//	member promote ID
+//	member promote [--force] ID
 //	member remove [--wait] ID     (--wait blocks until safe to decommission)
 //	member safe ID
 //	failpoint set ENDPOINT NAME SPEC
@@ -168,14 +168,23 @@ func run(args []string) error {
 			}
 			printJSON(r)
 		case "promote":
-			if len(args) != 3 {
-				return errors.New("member promote ID")
+			pfs := flag.NewFlagSet("promote", flag.ContinueOnError)
+			force := pfs.Bool("force", false, "skip the check that the learner is caught up")
+			if err := pfs.Parse(args[2:]); err != nil {
+				return err
 			}
-			id, err := parseID(args[2])
+			if pfs.NArg() != 1 {
+				return errors.New("member promote [--force] ID")
+			}
+			id, err := parseID(pfs.Arg(0))
 			if err != nil {
 				return err
 			}
-			r, err := c.Promote(ctx, id)
+			promote := c.Promote
+			if *force {
+				promote = c.ForcePromote
+			}
+			r, err := promote(ctx, id)
 			if err != nil {
 				return err
 			}

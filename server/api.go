@@ -51,7 +51,8 @@ const (
 	CodeTimeout        = "timeout"         // outcome unknown; retry with the same seq
 	CodeSessionExpired = "session_expired" // outcome unknown; start a new session
 	CodeStaleSeq       = "stale_seq"
-	CodeRejected       = "rejected" // e.g. invalid configuration change
+	CodeRejected       = "rejected"          // e.g. invalid configuration change
+	CodeLearnerBehind  = "learner_not_ready" // promotion refused until the learner catches up
 	CodeInternal       = "internal"
 )
 
@@ -268,6 +269,8 @@ type MemberChange struct {
 	ID       uint64 `json:"id"`
 	PeerAddr string `json:"peer_addr,omitempty"`
 	UUID     uint64 `json:"uuid,omitempty"`
+	// Force skips the catch-up check on promote.
+	Force bool `json:"force,omitempty"`
 }
 
 // MemberChangeResponse reports where a change takes effect.
@@ -300,6 +303,21 @@ func (s *Server) handleMemberChange(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
+	if cc.Type == qpb.ConfPromote && !req.Force {
+		var rerr error
+		if err := s.node.Do(ctx, func(rn *quepaxa.RawNode) { rerr = rn.LearnerReady(cc.ID, s.cfg.PromoteMaxLag) }); err != nil {
+			s.nodeErr(w, err)
+			return
+		}
+		switch {
+		case errors.Is(rerr, quepaxa.ErrLearnerNotReady):
+			writeErr(w, http.StatusConflict, CodeLearnerBehind, rerr)
+			return
+		case rerr != nil:
+			writeErr(w, http.StatusConflict, CodeRejected, rerr)
+			return
+		}
+	}
 	res, err := s.node.ProposeConfChange(ctx, cc)
 	if err != nil {
 		if res.Entry.ConfErr != nil {

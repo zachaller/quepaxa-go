@@ -1,0 +1,137 @@
+# quepaxa-go
+
+A Go implementation of **QuePaxa** (Tennage et al., SOSP 2023), plus a
+replicated key-value server built on it and a test framework modelled on
+etcd's.
+
+QuePaxa is asynchronous, randomized consensus with a one-round-trip leader
+fast path. Where Raft or Multi-Paxos wait for a failure-detector timeout
+and then run a view change, QuePaxa uses *hedging*. Each other replica starts
+proposing after a delay set by its place in the slot's hedging order. Timing
+never affects safety, and a slow or failed leader costs at most one hedging
+delay.
+
+The paper and its reference implementation assume crash-stop replicas,
+in-memory state and a fixed membership. This library adds what a production
+system needs:
+
+- crash recovery (incarnations and a durable fast-path fence);
+- a pipelined, batched multi-slot log with hedge deduplication;
+- catch-up and snapshots with a compaction floor;
+- membership changes through a Lamport α-window, with a decommission gate;
+- storage-identity binding;
+- agreed leader tuning.
+
+[`docs/design.md`](docs/design.md) argues the safety of each extension.
+
+## Layout
+
+| Package | What it is |
+|---|---|
+| `quepaxa` (root) | Sans-I/O core. `RawNode` follows the shape of etcd's `raft.RawNode`: `Tick`, `Step`, `Propose`, `ProposeConfChange`, `Ready`, `Advance`. Standard library only. |
+| `qpb` | Messages and entries, with a hand-written binary codec (fuzzed). |
+| `vfs`, `wal`, `walstore` | Filesystem abstraction with a power-loss model; a CRC-chained, segmented WAL; durable storage for the core. |
+| `transport/tcp`, `transport/memnet` | TCP transport (optional mutual TLS, cluster/sender handshake) and an in-process network. |
+| `node` | Runtime: Ready loop, `StateMachine` interface, propose and read-barrier futures, snapshots. |
+| `kv` | Replicated KV state machine with client sessions (exactly-once). |
+| `server`, `client` | HTTP/JSON KV and admin API, Prometheus metrics, failpoints; Go client with endpoint failover. |
+| `cmd/quepaxa-kv`, `cmd/quepaxactl`, `cmd/quepaxa-bench` | Server binary, CLI and load generator. |
+| `quepaxatest`, `internal/sim`, `tests/…`, `tla/` | The test framework (below). |
+
+## Quick start
+
+Start a three-replica cluster on one machine:
+
+```sh
+go build -o bin/ ./cmd/...
+
+CLUSTER=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+for i in 1 2 3; do
+  bin/quepaxa-kv --id $i --cluster-id 1 --data-dir /tmp/qpx$i \
+    --listen-peer 127.0.0.1:700$i --listen-client 127.0.0.1:800$i \
+    --initial-cluster $CLUSTER &
+done
+```
+
+Use it:
+
+```sh
+EP=--endpoints=http://127.0.0.1:8001,http://127.0.0.1:8002,http://127.0.0.1:8003
+bin/quepaxactl $EP put greeting hello
+bin/quepaxactl $EP get greeting
+bin/quepaxactl $EP cas greeting hello world      # use "-" as the old value for "absent"
+bin/quepaxactl $EP status
+bin/quepaxactl $EP members
+bin/quepaxa-bench $EP --clients 64 --duration 10s --workload mixed
+```
+
+Replace replica 3 with a new replica 4:
+
+```sh
+bin/quepaxactl $EP member add-learner 4 127.0.0.1:7004
+bin/quepaxa-kv --id 4 --cluster-id 1 --data-dir /tmp/qpx4 \
+  --listen-peer 127.0.0.1:7004 --listen-client 127.0.0.1:8004 --join $CLUSTER &
+bin/quepaxactl $EP member promote 4         # waits until 4 has caught up
+bin/quepaxactl $EP member remove --wait 3   # returns once 3 is safe to decommission
+```
+
+`promote` refuses a learner that isn't running or is more than
+`PromoteMaxLag` slots behind (1024 by default). The CLI keeps retrying until
+the learner catches up; `--force` skips the check.
+
+Wait for `remove --wait` before you shut down a removed replica. Until a
+majority of the new configuration has durably passed the change, the removed
+replica may hold the only durable copy of recent decisions.
+
+For TLS, see `--peer-cert/--peer-key/--peer-ca` and
+`--client-cert/--client-key/--client-ca`. Run `quepaxa-kv -h` for every flag.
+
+## Using the library
+
+Use the runtime in `node` with your own `StateMachine`, or drive `RawNode`
+yourself:
+
+```go
+for rn.HasReady() {
+    rd := rn.Ready()
+    send(rd.Messages)          // may leave before persisting
+    persist(rd)                // fsync if rd.MustSync
+    send(rd.MessagesAfterSync) // only after persist returned
+    apply(rd.Committed)
+    rn.Advance()
+}
+```
+
+The package documentation states the full durability contract.
+
+## Testing
+
+[`docs/testing.md`](docs/testing.md) describes each layer. In short:
+
+```sh
+make test         # unit tests, datadriven goldens, short simulation and robustness, -race
+make canary       # every reintroduced fatal bug must be caught by the simulator
+make sim SEEDS=1000
+make robustness   # Porcupine linearizability, in-process cluster under faults
+make e2e          # multi-process chaos: SIGKILL, SIGSTOP, partitions, failpoints
+make tla          # TLC model checking of the protocol and reconfiguration specs
+make fuzz-smoke
+make bench
+```
+
+The layers:
+
+- **Deterministic simulation.** A seeded, virtual-time simulator with
+  crashes that lose unsynced writes, torn writes, partitions, membership
+  churn and compaction. It checks invariants continuously: agreement,
+  externalisation ≤ durable state, recoverability, fence discipline, and
+  others.
+- **Canaries.** Test-only knobs reintroduce known-fatal bugs, and CI asserts
+  the simulator catches each one.
+- **Linearizability under faults.** Real servers, WAL and TCP behind a fault
+  proxy, power-loss crashes, member replacement; the history is checked with
+  Porcupine.
+- **Multi-process chaos.** The same checks against OS processes, with
+  build-tagged failpoints.
+- **TLA+.** A single-slot spec with crash recovery and the fence, and a
+  reconfiguration spec, each with canary models TLC must refute.

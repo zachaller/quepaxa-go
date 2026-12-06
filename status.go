@@ -1,6 +1,7 @@
 package quepaxa
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/zachaller/quepaxa-go/qpb"
@@ -118,4 +119,35 @@ func (rn *RawNode) SafeToDecommission(id qpb.ReplicaID) (bool, error) {
 		}
 	}
 	return n >= c.Quorum(), nil
+}
+
+// ErrLearnerNotReady is returned by LearnerReady for a learner that is not
+// caught up.
+var ErrLearnerNotReady = errors.New("quepaxa: learner is not caught up")
+
+// LearnerReady reports whether learner id is close enough to this replica's
+// commit index to be promoted. A voter that is far behind adds nothing to
+// fault tolerance until it catches up, and while it is behind a single
+// further failure can cost the cluster its quorum. The check uses the
+// durable watermark the learner last reported, so the learner must be
+// running and connected.
+func (rn *RawNode) LearnerReady(id qpb.ReplicaID, maxLag uint64) error {
+	if rn.confs.empty() {
+		return ErrNoConfig
+	}
+	m, ok := rn.confs.latest().Member(id)
+	if !ok {
+		return ErrConfNotMember
+	}
+	if !m.Learner {
+		return fmt.Errorf("%w: already a voter", ErrConfState)
+	}
+	p := rn.peers[id]
+	if p == nil || p.lastHeard == 0 || rn.suspected(id) {
+		return fmt.Errorf("%w: replica %d has not been heard from recently", ErrLearnerNotReady, id)
+	}
+	if p.commit+maxLag < rn.commit {
+		return fmt.Errorf("%w: replica %d is at slot %d, commit is %d", ErrLearnerNotReady, id, p.commit, rn.commit)
+	}
+	return nil
 }

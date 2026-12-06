@@ -217,7 +217,7 @@ func (c *Client) write(ctx context.Context, req kvRequest) (Response, error) {
 func retryable(err error) bool {
 	var ae *APIError
 	if errors.As(err, &ae) {
-		return ae.Code == "unavailable" || ae.Code == "timeout" || ae.Status >= 500
+		return ae.Code == "unavailable" || ae.Code == "timeout" || ae.Code == "learner_not_ready" || ae.Status >= 500
 	}
 	return true // transport error
 }
@@ -315,8 +315,8 @@ type MemberChangeResult struct {
 	Effective uint64 `json:"effective"`
 }
 
-func (c *Client) memberChange(ctx context.Context, op string, id uint64, peerAddr string) (MemberChangeResult, error) {
-	body, _ := json.Marshal(map[string]any{"op": op, "id": id, "peer_addr": peerAddr})
+func (c *Client) memberChange(ctx context.Context, op string, id uint64, peerAddr string, force bool) (MemberChangeResult, error) {
+	body, _ := json.Marshal(map[string]any{"op": op, "id": id, "peer_addr": peerAddr, "force": force})
 	var out MemberChangeResult
 	err := c.retry(ctx, func(ctx context.Context, ep string) error {
 		return c.do(ctx, http.MethodPost, ep+"/v1/members", body, &out)
@@ -327,18 +327,24 @@ func (c *Client) memberChange(ctx context.Context, op string, id uint64, peerAdd
 // AddLearner adds a non-voting member reachable by peers at peerAddr.
 // Replica IDs must never be reused.
 func (c *Client) AddLearner(ctx context.Context, id uint64, peerAddr string) (MemberChangeResult, error) {
-	return c.memberChange(ctx, "add-learner", id, peerAddr)
+	return c.memberChange(ctx, "add-learner", id, peerAddr, false)
 }
 
-// Promote makes a caught-up learner a voter.
+// Promote makes a learner a voter. The server refuses a learner that is not
+// running or not caught up; Promote keeps retrying until it is, or ctx ends.
 func (c *Client) Promote(ctx context.Context, id uint64) (MemberChangeResult, error) {
-	return c.memberChange(ctx, "promote", id, "")
+	return c.memberChange(ctx, "promote", id, "", false)
+}
+
+// ForcePromote makes a learner a voter without the catch-up check.
+func (c *Client) ForcePromote(ctx context.Context, id uint64) (MemberChangeResult, error) {
+	return c.memberChange(ctx, "promote", id, "", true)
 }
 
 // Remove removes a member. Keep the removed replica running until
 // SafeToDecommission reports true.
 func (c *Client) Remove(ctx context.Context, id uint64) (MemberChangeResult, error) {
-	return c.memberChange(ctx, "remove", id, "")
+	return c.memberChange(ctx, "remove", id, "", false)
 }
 
 // SafeToDecommission reports whether a removed member may be shut down

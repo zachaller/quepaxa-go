@@ -72,7 +72,10 @@ type Config struct {
 	SnapshotEvery  uint64        // default 10000
 	MaxSessions    int           // default kv.DefaultMaxSessions
 	RequestTimeout time.Duration // default 10s
-	Logger         *slog.Logger
+	// PromoteMaxLag is how many slots behind this replica's commit index a
+	// learner may be and still be promoted (default 1024).
+	PromoteMaxLag uint64
+	Logger        *slog.Logger
 }
 
 // Server is a running replica.
@@ -108,6 +111,9 @@ func Start(cfg Config) (*Server, error) {
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
+	}
+	if cfg.PromoteMaxLag == 0 {
+		cfg.PromoteMaxLag = 1024
 	}
 	if cfg.PeerAdvertise == "" {
 		cfg.PeerAdvertise = cfg.PeerListen
