@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -100,6 +101,16 @@ func (c *cluster) start(id qpb.ReplicaID) {
 	}
 	c.nodes[id] = nd
 	c.net.Register(id, nd.Step)
+}
+
+// dump logs every running replica's status (on failure).
+func (c *cluster) dump() {
+	for id, n := range c.nodes {
+		cx, cancel := context.WithTimeout(context.Background(), time.Second)
+		st, err := n.Status(cx)
+		cancel()
+		c.t.Logf("replica %d: %+v %v", id, st, err)
+	}
 }
 
 func (c *cluster) kill(id qpb.ReplicaID) {
@@ -217,13 +228,16 @@ func TestLossyNetworkAndRestart(t *testing.T) {
 	c.net.SetDelay(0, 2*time.Millisecond)
 	cx := ctx(t)
 	for i := range 30 {
-		if _, err := c.nodes[1].Propose(cx, []byte(fmt.Sprintf("a%d", i))); err != nil {
+		if _, err := c.nodes[1].Propose(cx, []byte(fmt.Sprintf("a%d", i))); err != nil && !errors.Is(err, ErrResultCompacted) {
 			t.Fatal(err)
 		}
 	}
 	c.kill(3)
 	for i := range 30 {
-		if _, err := c.nodes[2].Propose(cx, []byte(fmt.Sprintf("b%d", i))); err != nil {
+		// ErrResultCompacted means applied (within a snapshot this replica
+		// installed while catching up through the lossy network).
+		if _, err := c.nodes[2].Propose(cx, []byte(fmt.Sprintf("b%d", i))); err != nil && !errors.Is(err, ErrResultCompacted) {
+			c.dump()
 			t.Fatal(err)
 		}
 	}
@@ -231,7 +245,7 @@ func TestLossyNetworkAndRestart(t *testing.T) {
 	// possibly through a snapshot.
 	c.start(3)
 	for i := range 30 {
-		if _, err := c.nodes[3].Propose(cx, []byte(fmt.Sprintf("c%d", i))); err != nil {
+		if _, err := c.nodes[3].Propose(cx, []byte(fmt.Sprintf("c%d", i))); err != nil && !errors.Is(err, ErrResultCompacted) {
 			t.Fatal(err)
 		}
 	}

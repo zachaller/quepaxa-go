@@ -67,6 +67,10 @@ func writeErr(w http.ResponseWriter, status int, code string, err error) {
 
 func (s *Server) nodeErr(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, node.ErrResultCompacted):
+		// Applied, result unknown here: a retry within the client session
+		// returns the cached result.
+		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, err)
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, err)
 	case errors.Is(err, node.ErrStopped), errors.Is(err, quepaxa.ErrNoConfig):

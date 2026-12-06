@@ -111,6 +111,7 @@ func (s *MemoryStorage) Apply(rd *Ready) {
 // reference semantics of persisting a Ready, shared by MemoryStorage and
 // the simulator.
 func ApplyToMaps(rd *Ready, hs *qpb.HardState, snap **qpb.Snapshot, decisions map[uint64]qpb.Decision, rec map[uint64]qpb.RecorderState) {
+	oldFloor := hs.Floor
 	if rd.HardState != nil {
 		*hs = *rd.HardState
 	}
@@ -130,14 +131,29 @@ func ApplyToMaps(rd *Ready, hs *qpb.HardState, snap **qpb.Snapshot, decisions ma
 	if rd.WipeRecorder {
 		clear(rec)
 	}
-	for slot := range rec {
-		if slot <= hs.Floor {
-			delete(rec, slot)
+	// Prune at or below the floor. Only a raised floor can make anything
+	// prunable, except recorder states written in this Ready.
+	if hs.Floor > oldFloor {
+		for slot := range rec {
+			if slot <= hs.Floor {
+				delete(rec, slot)
+			}
 		}
-	}
-	for slot := range decisions {
-		if slot <= hs.Floor {
-			delete(decisions, slot)
+		for slot := range decisions {
+			if slot <= hs.Floor {
+				delete(decisions, slot)
+			}
+		}
+	} else {
+		for _, r := range rd.Recorder {
+			if r.Slot <= hs.Floor {
+				delete(rec, r.Slot)
+			}
+		}
+		for _, d := range rd.Decisions {
+			if d.Slot <= hs.Floor {
+				delete(decisions, d.Slot)
+			}
 		}
 	}
 }

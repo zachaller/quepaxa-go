@@ -52,6 +52,9 @@ const (
 	FlagFirstElided
 	// FlagPrevElided: Prev.Value was omitted because Prev.ID equals ReqID.
 	FlagPrevElided
+	// FlagIdentityRejected (on a Heartbeat): the recipient's ID is bound to
+	// different storage; the recipient was replaced and must halt.
+	FlagIdentityRejected
 )
 
 // Message is the unit of communication between replicas. Fields not used by

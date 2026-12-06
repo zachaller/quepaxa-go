@@ -67,12 +67,19 @@ type Config struct {
 // Errors returned by Node.
 var (
 	ErrStopped = errors.New("node: stopped")
+	// ErrResultCompacted: the proposal was applied, but this replica caught
+	// up through a snapshot that covers it, so its result is not available
+	// here. The outcome is "applied"; retry an idempotent request (for
+	// example within a client session) to read its result.
+	ErrResultCompacted = errors.New("node: proposal applied, but its result was compacted")
 )
 
 // Result is the outcome of a proposal.
 type Result struct {
 	Value any
 	Entry quepaxa.CommittedEntry
+	// Compacted: applied within an installed snapshot; Value is unknown.
+	Compacted bool
 }
 
 type pending struct {
@@ -193,6 +200,9 @@ func (n *Node) submit(ctx context.Context, e qpb.Entry) (Result, error) {
 	}
 	select {
 	case r := <-p.done:
+		if r.Compacted {
+			return r, ErrResultCompacted
+		}
 		if r.Entry.Slot == 0 {
 			return r, n.stopErr()
 		}
@@ -441,6 +451,9 @@ func (n *Node) handleReady() error {
 		}
 		failpoint.Inject("afterApply")
 		n.rn.Advance()
+		if rd.InstallSnapshot {
+			n.settleCompacted(rd.Snapshot.Meta.Index)
+		}
 		if confChanged {
 			n.notifyConfig()
 		}
@@ -455,6 +468,28 @@ func (n *Node) handleReady() error {
 		}
 	}
 	return nil
+}
+
+// settleCompacted resolves proposals and read barriers whose batches were
+// applied within an installed snapshot: they are never emitted as
+// committed entries.
+func (n *Node) settleCompacted(index uint64) {
+	for bid, fs := range n.futures {
+		if n.rn.BatchApplied(bid) {
+			for i, p := range fs {
+				p.done <- Result{Compacted: true, Entry: quepaxa.CommittedEntry{Slot: index, Batch: bid, Index: i, Entry: p.entry}}
+			}
+			delete(n.futures, bid)
+		}
+	}
+	for bid, rs := range n.readers {
+		if n.rn.BatchApplied(bid) {
+			for _, r := range rs {
+				r <- nil
+			}
+			delete(n.readers, bid)
+		}
+	}
 }
 
 func (n *Node) notifyConfig() {

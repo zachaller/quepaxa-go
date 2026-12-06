@@ -135,8 +135,10 @@ func (c *InProc) start(m *Member, initial, join map[qpb.ReplicaID]string) error 
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	c.mu.Lock()
 	m.clientLn = cln.Addr().String()
 	m.Endpoint = "http://" + m.clientLn
+	c.mu.Unlock()
 	m.Proxy.SetTarget(pln.Addr().String())
 	srv, err := server.Start(server.Config{
 		ID: m.ID, ClusterID: 1, DataDir: "/data", FS: m.FS,
@@ -152,7 +154,9 @@ func (c *InProc) start(m *Member, initial, join map[qpb.ReplicaID]string) error 
 		_ = cln.Close()
 		return err
 	}
+	c.mu.Lock()
 	m.Srv = srv
+	c.mu.Unlock()
 	return nil
 }
 
@@ -325,7 +329,7 @@ func (c *InProc) ReplaceMember(ctx context.Context, victim qpb.ReplicaID) (qpb.R
 		return 0, err
 	}
 	m := &Member{ID: id, FS: vfs.NewMem(), Proxy: p}
-	if _, err := cl.AddLearner(ctx, uint64(id), p.Addr()); err != nil {
+	if _, err := cl.AddLearner(ctx, uint64(id), p.Addr()); err != nil && !memberIs(ctx, cl, id, func(m *client.Member) bool { return m != nil }) {
 		return 0, fmt.Errorf("add learner %d: %w", id, err)
 	}
 	c.mu.Lock()
@@ -348,10 +352,11 @@ func (c *InProc) ReplaceMember(ctx context.Context, victim qpb.ReplicaID) (qpb.R
 			return 0, fmt.Errorf("learner %d did not catch up: %w", id, err)
 		}
 	}
-	if _, err := cl.Promote(ctx, uint64(id)); err != nil {
+	// A retried change may find its first attempt already applied.
+	if _, err := cl.Promote(ctx, uint64(id)); err != nil && !memberIs(ctx, cl, id, func(m *client.Member) bool { return m != nil && m.Voter }) {
 		return 0, fmt.Errorf("promote %d: %w", id, err)
 	}
-	if _, err := cl.Remove(ctx, uint64(victim)); err != nil {
+	if _, err := cl.Remove(ctx, uint64(victim)); err != nil && !memberIs(ctx, cl, victim, func(m *client.Member) bool { return m == nil }) {
 		return 0, fmt.Errorf("remove %d: %w", victim, err)
 	}
 	for {
@@ -374,6 +379,21 @@ func (c *InProc) ReplaceMember(ctx context.Context, victim qpb.ReplicaID) (qpb.R
 		c.mu.Unlock()
 	}
 	return id, nil
+}
+
+// memberIs reports whether the newest configuration's entry for id (nil
+// if absent) satisfies f.
+func memberIs(ctx context.Context, cl *client.Client, id qpb.ReplicaID, f func(*client.Member) bool) bool {
+	ms, err := cl.Members(ctx)
+	if err != nil {
+		return false
+	}
+	for i := range ms {
+		if ms[i].ID == uint64(id) {
+			return f(&ms[i])
+		}
+	}
+	return f(nil)
 }
 
 func (c *InProc) anyEndpoint(except qpb.ReplicaID) string {

@@ -21,9 +21,10 @@ var (
 )
 
 type peer struct {
-	lastHeard uint64
-	lastSent  uint64
-	commit    uint64 // highest durable watermark reported
+	lastHeard    uint64
+	lastSent     uint64
+	lastRejected uint64 // last identity rejection sent
+	commit       uint64 // highest durable watermark reported
 }
 
 type readyState struct {
@@ -288,8 +289,23 @@ func (rn *RawNode) Step(m qpb.Message) error {
 	if m.From == rn.id && m.Type != qpb.MsgRecordReply {
 		return fmt.Errorf("quepaxa: message from self of type %s", m.Type)
 	}
+	if m.Type == qpb.MsgHeartbeat && m.Flags&qpb.FlagIdentityRejected != 0 && rn.cfg.UUID != 0 {
+		// A peer knows our ID is bound to other storage. Bindings never
+		// change and IDs are never reused, so we were replaced.
+		rn.halted = ErrIdentityReplaced
+		rn.logger.Error("peer reports this replica's ID bound to different storage; halting", "peer", uint64(m.From))
+		return rn.halted
+	}
 	if !rn.confs.empty() && m.From != rn.id {
 		if mem, ok := rn.confs.latest().Member(m.From); ok && mem.UUID != 0 && m.FromUUID != mem.UUID {
+			// Tell the sender (rate-limited), so a replaced replica stops
+			// instead of retrying forever.
+			if m.FromUUID != 0 {
+				if p := rn.peer(m.From); p.lastRejected == 0 || rn.now >= p.lastRejected+uint64(rn.cfg.HeartbeatTicks) {
+					p.lastRejected = max(rn.now, 1)
+					rn.send(qpb.Message{Type: qpb.MsgHeartbeat, To: m.From, Flags: qpb.FlagIdentityRejected}, false)
+				}
+			}
 			return ErrUUIDMismatch
 		}
 	}
@@ -501,6 +517,12 @@ func (rn *RawNode) Propose(entries ...qpb.Entry) (qpb.BatchID, error) {
 	rn.maybePropose()
 	return b.ID, nil
 }
+
+// BatchApplied reports whether a batch is part of the applied prefix (or
+// can never be applied, for a batch of an older incarnation of its origin).
+// After a snapshot install, batches applied within the snapshot are never
+// emitted as committed entries; use this to settle their proposers.
+func (rn *RawNode) BatchApplied(id qpb.BatchID) bool { return rn.dedup.done(id) }
 
 // ProposeConfChange submits a configuration change.
 func (rn *RawNode) ProposeConfChange(cc qpb.ConfChange) (qpb.BatchID, error) {
