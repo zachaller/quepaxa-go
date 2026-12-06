@@ -7,7 +7,7 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness robustness-long e2e tla bench cover clean ci
+        robustness robustness-long e2e tla bench bench-micro cover clean ci
 
 all: build vet test
 
@@ -68,6 +68,11 @@ tla:
 
 bench:
 	$(GO) test -run '^$$' -bench . -benchmem -count=5 ./qpb/ ./wal/ . ./tests/bench/... | tee bench.txt
+
+## Protocol, codec and WAL micro-benchmarks only (used by the bench workflow).
+BENCHOUT ?= bench.txt
+bench-micro:
+	$(GO) test -run '^$$' -bench . -benchmem -count=6 ./qpb/ ./wal/ . | tee $(BENCHOUT)
 
 cover:
 	$(GO) test -count=1 -coverprofile=coverage.out ./ ./qpb/ ./wal/ ./vfs/ ./node/ ./kv/

@@ -189,3 +189,4 @@ report a violation. `make tla` downloads TLC on first use.
 | `ci` | build, vet, lint, `make test` (race detector), canaries, a 300-seed simulator sweep, fuzz smoke |
 | `robustness` | in-process robustness and multi-process e2e, uploading reports on failure |
 | `nightly` | 20,000-seed simulator sweep, 5-minute fuzzing per target, long robustness and e2e runs |
+| `bench` | on pull requests: protocol, codec and WAL micro-benchmarks of head vs. base, compared with benchstat in the job summary |
