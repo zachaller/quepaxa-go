@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode"
 )
 
 var flagTLATrace = flag.String("sim.tlatrace", "", "write TLA+ trace modules for tla/TraceValidation.tla into this directory")
@@ -58,11 +60,10 @@ func TestExportTLATrace(t *testing.T) {
 }
 
 func sanitize(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
-			b[i] = '_'
+	return strings.Map(func(c rune) rune {
+		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+			return c
 		}
-	}
-	return string(b)
+		return '_'
+	}, s)
 }
