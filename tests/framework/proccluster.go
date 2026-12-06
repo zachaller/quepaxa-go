@@ -60,7 +60,7 @@ func freePort(t testing.TB) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	return ln.Addr().String()
 }
 
@@ -95,7 +95,6 @@ type Proc struct {
 	mu      sync.Mutex
 	procs   map[qpb.ReplicaID]*proc
 	initial string
-	clients []*client.Client
 }
 
 // StartProc starts a bootstrapped multi-process cluster.
