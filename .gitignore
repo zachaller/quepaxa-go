@@ -4,3 +4,5 @@
 *.test
 /testdata/fuzz-artifacts/
 /tests/**/_artifacts/
+/tla/_artifacts/
+/tla/.cache/

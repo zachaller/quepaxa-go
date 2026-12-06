@@ -355,6 +355,9 @@ func (s *Sim) checkExternalised(r *replica, m qpb.Message) {
 
 // onTrace checks protocol-level invariants as events happen.
 func (s *Sim) onTrace(r *replica, e quepaxa.TraceEvent) {
+	if s.p.OnTrace != nil {
+		s.p.OnTrace(e)
+	}
 	switch e.Kind {
 	case quepaxa.TraceBoot:
 		// An incarnation may be reused only if nothing carrying it was sent.

@@ -55,6 +55,8 @@ type Profile struct {
 	RecorderAmnesia bool // never persist recorder state
 	// ChaosFraction of Duration has faults; the rest heals and converges.
 	ChaosFraction float64
+	// OnTrace, if set, observes every protocol trace event (trace export).
+	OnTrace func(quepaxa.TraceEvent)
 }
 
 // DefaultProfile returns a moderately hostile profile.

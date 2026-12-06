@@ -7,7 +7,7 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness robustness-long e2e tla bench bench-micro cover clean ci
+        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci
 
 all: build vet test
 
@@ -65,6 +65,11 @@ e2e:
 ## TLA+ model checking (downloads TLC on first use).
 tla:
 	./tla/run.sh
+
+## Check simulator traces of the Go code against the TLA+ spec.
+TRACE_SEEDS ?= 3
+tla-trace:
+	./tla/trace.sh $(TRACE_SEEDS)
 
 bench:
 	$(GO) test -run '^$$' -bench . -benchmem -count=5 ./qpb/ ./wal/ . ./tests/bench/... | tee bench.txt

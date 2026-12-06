@@ -182,6 +182,30 @@ no-ops otherwise. They are armed over HTTP
 Model configurations check agreement. Canary configurations must make TLC
 report a violation. `make tla` downloads TLC on first use.
 
+### Trace validation
+
+`make tla-trace` checks that the Go code behaves as the spec says:
+
+1. **Export.** The simulator exports traces (`internal/sim/tlatrace.go`, test
+   `TestExportTLATrace`). Each trace covers the six busiest slots of one
+   seed: recorder transitions, Records sent, fast-path decisions, decisions
+   and restarts.
+2. **Normalise.** Priorities and proposal IDs become dense ranks, which
+   keeps the order `Proposal.Compare` uses.
+3. **Check.** `tla/trace.sh` runs TLC on `tla/TraceValidation.tla` for each
+   trace. That module instantiates `QuePaxa.tla` and checks:
+   - every recorder transition is the spec's `RecordStep`;
+   - recorder state for a slot changes only through Record steps within an
+     incarnation;
+   - H is used only at step 4, with one H proposal per slot;
+   - the fast path decides only H proposals;
+   - agreement and validity per slot;
+   - incarnations only grow.
+
+A trace that fails is copied, with the TLC log, to `tla/_artifacts/`.
+Altered traces (a lost maximum, a second H proposal, a conflicting decision)
+are each rejected, so the check is not vacuous.
+
 ## CI
 
 | Workflow | What it runs |
