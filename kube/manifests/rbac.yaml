@@ -1,0 +1,36 @@
+# What each pod's store member needs from the API server: its cluster
+# record (one ConfigMap) and uncached reads of the pods in its namespace.
+# Add your controller's own permissions separately.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: my-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: my-controller-store
+rules:
+  # create cannot be limited by resourceNames.
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [my-controller-kv]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: my-controller-store
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: my-controller-store
+subjects:
+  - kind: ServiceAccount
+    name: my-controller

@@ -355,6 +355,37 @@ the record no longer lists it and its decommission gate holds, or when
 `LeaveTimeout` passes; keep `LeaveTimeout` below the grace period. A
 leaver whose grace runs out is simply a dead voter.
 
+### 5.3 The `kube` adapter
+
+The nested `kube` module implements `membership.Platform` with client-go,
+and wraps the runner as a controller-runtime `Runnable`.
+[`docs/kubernetes.md`](kubernetes.md) is the deployment guide.
+
+- **The record**
+  - It is one ConfigMap, under the key `record`. Compare-and-swap is an
+    update that carries the resourceVersion that was read, so the API
+    server refuses it if the object changed since.
+  - Creation uses `Create`, which fails if the object exists.
+  - A ConfigMap without a record (made by hand) counts as no record and
+    is filled in place.
+- **Pod reads** are direct `GET`s with no resourceVersion. The API server
+  serves those from etcd with a quorum read, so a death certificate
+  reflects every change made before the read. The adapter never reads
+  pods from an informer cache. A cached *record* read is harmless,
+  because changes go through compare-and-swap.
+- **Runnable.** `Member.Start` runs the runner; `NeedLeaderElection` is
+  false. On shutdown the manager cancels the context and the member
+  leaves gracefully. So the manager's `GracefulShutdownTimeout` must
+  exceed `LeaveTimeout`, and the pod's grace period must exceed both.
+- **Peer TLS.**
+  - The adapter reads `tls.crt`, `tls.key` and `ca.crt` from a mounted
+    Secret, and verifies the fixed name `quepaxa-peer`.
+  - It reloads the certificate and key when they change, checking at
+    most every 10 s. A long-lived pod therefore keeps a valid certificate
+    across cert-manager renewals, and keeps the last good pair if an
+    update is half written.
+  - The CA bundle is read once at start.
+
 ## 6. Catch-up, compaction and snapshots
 
 - **Learning decisions.**
@@ -515,6 +546,9 @@ tens of megabytes.
 - Memory-only mode loses everything if a majority of the voters is lost
   within one repair window; see section 5.1. With `membership`, the store
   then restarts empty under a new generation (section 5.2).
+- With `membership`, a hard-dead node gives no death certificate until its
+  pod objects are removed. If it held a majority of the voters, the store
+  is unavailable until then (`docs/kubernetes.md`, "Failures").
 
 - Values travel by value. Replies elide values equal to the request's, but
   there is no value-by-reference scheme for large batches.

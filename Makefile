@@ -7,7 +7,8 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci membership-model
+        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci membership-model \
+        kube-test kube-image kube-e2e
 
 all: build vet test
 
@@ -47,6 +48,21 @@ canary:
 ## rule, random walks, convergence, and the planner canaries.
 membership-model:
 	$(GO) test ./membership/ -count=1 -run 'TestPlan' -v
+
+## The kube module (nested Go module): unit tests with the fake clientset,
+## the shipped manifests checked, and the e2e test compiled.
+kube-test:
+	cd kube && $(GO) vet ./... && $(GO) vet -tags e2e ./... && $(GO) test -race -count=1 ./...
+
+## The kind end-to-end test image (see kube/e2e/Dockerfile).
+kube-image:
+	cd kube && CGO_ENABLED=0 $(GO) build -trimpath -o e2e/bin/app ./e2e/app
+	docker build -t quepaxa-e2e:dev kube/e2e
+
+## Kind end-to-end test: needs a cluster from kube/e2e/kind.yaml with the
+## image loaded (see .github/workflows/kind.yml).
+kube-e2e:
+	cd kube && $(GO) test -tags e2e -count=1 -timeout 50m -v ./e2e/
 
 ## Short native fuzzing of every fuzz target.
 fuzz-smoke:
@@ -90,7 +106,7 @@ cover:
 	$(GO) test -count=1 -coverprofile=coverage.out ./ ./qpb/ ./wal/ ./vfs/ ./node/ ./kv/
 	$(GO) tool cover -func=coverage.out | tail -1
 
-ci: build vet lint test canary membership-model sim fuzz-smoke
+ci: build vet lint test canary membership-model kube-test sim fuzz-smoke
 
 clean:
 	rm -rf coverage.out bench.txt

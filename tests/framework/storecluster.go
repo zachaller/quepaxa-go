@@ -336,9 +336,16 @@ func (d *StoreDriver) fail(in Input) (Output, string) {
 }
 
 func (d *StoreDriver) do(ctx context.Context, s *store.Store, in Input) (Output, string) {
+	return StoreOp(ctx, s, in, d.Stale)
+}
+
+// StoreOp runs one traffic operation on s and classifies its outcome as
+// Driver.Do does. stale reads local state without a read barrier. The
+// Kubernetes end-to-end test app serves it over HTTP.
+func StoreOp(ctx context.Context, s *store.Store, in Input, stale bool) (Output, string) {
 	if in.Op == "get" {
 		var opts []store.ReadOption
-		if d.Stale {
+		if stale {
 			opts = append(opts, store.Stale())
 		}
 		kv, ok, _, err := s.Get(ctx, in.Key, opts...)
@@ -379,7 +386,11 @@ func (d *StoreDriver) do(ctx context.Context, s *store.Store, in Input) (Output,
 		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if r, err := pe.Wait(wctx); err == nil {
-			return Output{Found: r.Found, Succeeded: r.OK, Version: r.Version}, "ok"
+			out := Output{Found: r.Found, Succeeded: r.OK, Version: r.Version}
+			if in.Op == "delete" {
+				out.Version = 0
+			}
+			return out, "ok"
 		}
 	}
 	return Output{Unknown: true}, "unknown"

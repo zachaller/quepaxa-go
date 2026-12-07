@@ -21,3 +21,19 @@ jobs:
       - run: make membership-model
       - run: make sim SEEDS=300
       - run: make fuzz-smoke FUZZTIME=10s
+  kube:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            go.sum
+            kube/go.sum
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.5.0
+          working-directory: kube
+          args: --build-tags=e2e
+      - run: make kube-test

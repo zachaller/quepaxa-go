@@ -22,7 +22,10 @@ system needs:
 - storage-identity binding;
 - agreed leader tuning;
 - an optional memory-only mode for deployments without disks, where every
-  restart joins as a new member (`Config.Ephemeral`).
+  restart joins as a new member (`Config.Ephemeral`);
+- a shared, linearizable store for the replicas of a Kubernetes controller,
+  run as a plain Deployment with no volumes or operator steps
+  ([`docs/kubernetes.md`](docs/kubernetes.md)).
 
 [`docs/design.md`](docs/design.md) argues the safety of each extension.
 
@@ -38,6 +41,7 @@ system needs:
 | `kv` | Replicated KV state machine with client sessions (exactly-once). |
 | `store` | Replicated KV for embedded members: versions, compare-and-swap, TTLs on log time, watches, pending handles for timed-out writes. Runs on durable or memory-only members. |
 | `membership` | Memory-only members as short-lived processes (Deployment pods): a compare-and-swap cluster record, a pure planner, automatic restart under a new generation, readiness latch, graceful leave. Platform-neutral. |
+| `kube` (nested module) | Runs the memory-only store inside a Kubernetes controller deployed as a plain Deployment: client-go platform, controller-runtime `Runnable`, manifests, kind end-to-end test. See [`docs/kubernetes.md`](docs/kubernetes.md). |
 | `embed` | A member embedded in your program: storage (durable or memory-only), transport, runtime and membership helpers around your `StateMachine`. |
 | `server`, `client` | HTTP/JSON KV and admin API (built on `embed`), Prometheus metrics, failpoints; Go client with endpoint failover. |
 | `cmd/quepaxa-kv`, `cmd/quepaxactl`, `cmd/quepaxa-bench` | Server binary, CLI and load generator. |
@@ -130,6 +134,8 @@ kvs, w, err := st.ListAndWatch(ctx, "lock/")
 make test         # unit tests, datadriven goldens, short simulation and robustness, -race
 make canary       # every reintroduced fatal bug must be caught by the simulator
 make membership-model  # exhaustive search of the membership planner, with canaries
+make kube-test    # the kube module: fake API server, mutual TLS, manifest checks
+make kube-e2e     # kind: rollout, pod deletion, node drain, majority loss (CI)
 make sim SEEDS=1000
 make robustness   # Porcupine linearizability, in-process cluster under faults
 make e2e          # multi-process chaos: SIGKILL, SIGSTOP, partitions, failpoints
