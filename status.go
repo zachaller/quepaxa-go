@@ -30,9 +30,16 @@ type Status struct {
 	PendingWork   int
 	RecorderSlots int
 	Config        qpb.Config // newest decided configuration
-	Leader        qpb.ReplicaID
-	Peers         []PeerStatus
-	Halted        error
+	// Effective is the configuration governing the next slot to decide
+	// (Commit+1). It differs from Config while a change is inside the
+	// α-window. Empty if not yet known.
+	Effective qpb.Config
+	// Settled reports ConfSettled: the newest configuration governs, all its
+	// voters are alive, and a majority of them hold every slot before it.
+	Settled bool
+	Leader  qpb.ReplicaID
+	Peers   []PeerStatus
+	Halted  error
 }
 
 // Status returns the replica's status.
@@ -56,7 +63,9 @@ func (rn *RawNode) Status() Status {
 		s.Config = rn.confs.latest().Clone()
 		if rn.knowsConfig(rn.commit + 1) {
 			s.Leader = rn.effLeader(rn.commit + 1)
+			s.Effective = rn.confs.at(rn.commit + 1).Clone()
 		}
+		s.Settled = rn.ConfSettled()
 	}
 	for _, id := range sortedKeys(rn.peers) {
 		p := rn.peers[id]
@@ -83,42 +92,85 @@ func (rn *RawNode) SafeToDecommission(id qpb.ReplicaID) (bool, error) {
 	if rn.confs.empty() {
 		return false, ErrNoConfig
 	}
-	latest := rn.confs.latest()
-	if _, ok := latest.Member(id); ok {
+	if _, ok := rn.confs.latest().Member(id); ok {
 		return false, fmt.Errorf("quepaxa: replica %d is still a member", id)
 	}
-	e, known := rn.confs.removedAt[id]
-	if !known {
-		found := false
-		for _, r := range latest.Removed {
-			found = found || r == id
-		}
-		if !found {
-			return false, fmt.Errorf("quepaxa: replica %d was never a member", id)
-		}
-		// Removed before our history begins: be conservative.
-		e = rn.commit + 1
+	e, ok := rn.confs.removalEffective(id)
+	if !ok {
+		return false, fmt.Errorf("quepaxa: replica %d was never a member", id)
 	}
 	if rn.knobs.on(func(t *TestingKnobs) bool { return t.EarlyDecommission }) {
 		return true, nil
 	}
-	if rn.durableCommit+1 < e || !rn.knowsConfig(e) {
-		return false, nil
+	return rn.quorumHolds(e - 1), nil
+}
+
+// quorumHolds reports whether a majority of config(w+1)'s voters durably
+// hold every slot through w, as far as this replica knows. In ephemeral mode
+// a peer that is suspected of having failed is not counted: its memory, and
+// with it its copy, may be gone.
+func (rn *RawNode) quorumHolds(w uint64) bool {
+	if rn.durableCommit < w || !rn.knowsConfig(w+1) {
+		return false
 	}
-	c := rn.confs.at(e)
+	c := rn.confs.at(w + 1)
 	n := 0
 	for _, v := range c.Voters() {
-		w := uint64(0)
-		if v == rn.id {
-			w = rn.durableCommit
-		} else if p := rn.peers[v]; p != nil {
-			w = p.commit
-		}
-		if w+1 >= e {
+		if rn.holdsThrough(v, w) {
 			n++
 		}
 	}
-	return n >= c.Quorum(), nil
+	return n >= c.Quorum()
+}
+
+// holdsThrough reports whether replica v is known to durably hold every slot
+// through w.
+func (rn *RawNode) holdsThrough(v qpb.ReplicaID, w uint64) bool {
+	if v == rn.id {
+		return rn.durableCommit >= w
+	}
+	p := rn.peers[v]
+	if p == nil {
+		return false
+	}
+	if rn.cfg.Ephemeral && rn.suspected(v) {
+		return false
+	}
+	return p.commit >= w
+}
+
+// ConfSettled reports whether the cluster has fully absorbed its newest
+// configuration, as far as this replica knows:
+//
+//   - the newest decided configuration already governs the next slot (no
+//     change is pending inside the α-window);
+//   - every voter of it is alive (not suspected);
+//   - a majority of its voters durably hold every slot before it took
+//     effect.
+//
+// Only then can the cluster lose a minority of voters without losing a
+// decided slot: before that, some slot may be governed by an older
+// configuration whose surviving voters are not a majority, or decided slots
+// may be held only by voters that are gone. Memory-only deployments must not
+// take down another voter until the cluster is settled again.
+func (rn *RawNode) ConfSettled() bool {
+	if rn.confs.empty() {
+		return false
+	}
+	eff := rn.confs.latestEffective()
+	if eff > rn.commit+1 {
+		return false
+	}
+	latest := rn.confs.latest()
+	for _, v := range latest.Voters() {
+		if rn.suspected(v) {
+			return false
+		}
+	}
+	if eff <= 1 {
+		return true
+	}
+	return rn.quorumHolds(eff - 1)
 }
 
 // ErrLearnerNotReady is returned by LearnerReady for a learner that is not

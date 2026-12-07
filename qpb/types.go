@@ -311,8 +311,31 @@ type Config struct {
 	HedgeOrder []ReplicaID
 	// HedgeEpoch is the epoch of the last SetHedgeOrder applied, 0 if none.
 	HedgeEpoch uint64
-	// Removed lists replica IDs that were removed and may never return.
-	Removed []ReplicaID
+	// MaxID is the highest replica ID that has ever been a member. A new
+	// member's ID must be greater, so an ID never returns after removal. Use
+	// HighestID, which also covers configurations written before MaxID
+	// existed (where it is 0).
+	MaxID ReplicaID
+}
+
+// HighestID returns the highest replica ID ever used in c's history: MaxID,
+// or a current member's ID if that is higher.
+func (c *Config) HighestID() ReplicaID {
+	h := c.MaxID
+	for _, m := range c.Members {
+		h = max(h, m.ID)
+	}
+	return h
+}
+
+// WasMember reports whether id was a member of an earlier configuration and
+// has since been removed: it is no longer a member, but not above HighestID.
+func (c *Config) WasMember(id ReplicaID) bool {
+	if id == None || id > c.HighestID() {
+		return false
+	}
+	_, ok := c.Member(id)
+	return !ok
 }
 
 // Voters returns the IDs of voting members in ascending order.
@@ -361,7 +384,6 @@ func (c Config) Clone() Config {
 		out.Members[i] = m
 	}
 	out.HedgeOrder = slices.Clone(c.HedgeOrder)
-	out.Removed = slices.Clone(c.Removed)
 	return out
 }
 

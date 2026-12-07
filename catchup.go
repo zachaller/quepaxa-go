@@ -125,7 +125,7 @@ func (rn *RawNode) handleSnapshot(m qpb.Message) {
 		}
 	}
 	for id, w := range rn.work {
-		if rn.dedup.done(id) {
+		if rn.batchDone(id) {
 			delete(rn.work, id)
 			continue
 		}

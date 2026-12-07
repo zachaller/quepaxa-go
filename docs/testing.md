@@ -27,15 +27,21 @@ exact protocol behaviour:
 - hedging;
 - the fence after a restart;
 - snapshot install;
-- membership changes and the decommission gate.
+- membership changes and the decommission gate;
+- memory-only members (`ephemeral.txt`): ID reuse rejected, a removed
+  member's batch dropped the same way everywhere, an idle leaver reaching
+  its gate.
+
+`TestEphemeralStateBounded` (root package) replaces members 10,000 times and
+checks that configuration, dedup, peer and tuner state stay bounded.
 
 Commands include:
 
 - cluster setup: `add-nodes`, `add-learner`, `crash`, `restart`;
 - proposals: `propose`, `propose-conf-change`;
 - driving the cluster: `process-ready`, `deliver-msgs`, `drop`, `stabilize`,
-  `tick`, `run`;
-- inspection and maintenance: `compact`, `status`, `log`,
+  `tick`, `run`, `settle` (like `run`, but prints nothing);
+- inspection and maintenance: `compact`, `status`, `log`, `conf`,
   `safe-to-decommission`.
 
 ## Deterministic simulation
@@ -52,9 +58,16 @@ Every message goes through the wire codec.
   persisting a Ready (an arbitrary prefix of its writes survives).
 - Membership churn: add learner, promote, remove, decommission.
 - Compaction pressure.
+- Memory-only members (`Profile.Ephemeral`): every crash is permanent. A
+  supervisor replaces dead members under new IDs (remove first, then add
+  and promote) and rolls the cluster gracefully. The fault injector follows
+  the repair budget exactly: at most f voter losses per repair window, and
+  the window closes only once the cluster is settled (see
+  `docs/design.md`, section 5.1).
 
 **Profiles.** `calm`, `default`, `five-replicas`, `lossy`, `crashy`,
-`compacting`, `churn`, `churn-five`, `round-robin`, `adaptive`.
+`compacting`, `churn`, `churn-five`, `round-robin`, `adaptive`,
+`ephemeral`, `ephemeral-5`.
 
 **Invariants, checked continuously.**
 
@@ -76,8 +89,12 @@ Every message goes through the wire codec.
     within a step.
 - **Config agreement.** Every slot is governed by one configuration on every
   replica.
+- **Quorum alive (ephemeral).** No configuration that still governs slots
+  has a majority of its voters destroyed.
 - **End of run.** Convergence, and liveness after healing: operations
-  submitted after the network heals must be applied.
+  submitted after the network heals must be applied. In ephemeral profiles,
+  the supervisor must also have restored a full configuration whose members
+  are all up.
 
 Reproduce a failure exactly:
 
@@ -98,6 +115,10 @@ asserts that the simulator reports each one:
 - ignoring α;
 - no dedup;
 - recorder amnesia.
+
+Two more canaries break the memory-only rules rather than the code:
+`ephemeral-same-id-restart` restarts a destroyed replica empty under its old
+ID, and `ephemeral-draft-budget` closes the repair window too early.
 
 `EarlyDecommission` needs a disk loss right after a decommission, which the
 simulator rarely produces; TLA+ refutes it instead (see below).
@@ -181,7 +202,8 @@ no-ops otherwise. They are armed over HTTP
 - **`Reconfig.tla`** abstracts consensus to choose-once slots. It checks:
   - the α-window;
   - durable watermarks, copying and snapshot install;
-  - disk loss (at most f per configuration);
+  - disk loss: at most f per configuration (disk-backed), or the repair
+    budget of memory-only mode (`BUDGET = "window"`);
   - the decommission gate.
 
 Each model is `tla/models/<Spec>_<name>.cfg`. `make tla` (`tla/run.sh`)
@@ -207,6 +229,8 @@ downloads a pinned, checksum-verified TLC release and checks every model.
 | `Reconfig_canary_noAlphaWait` | deciding slot k before knowing slots through k−α | SlotAgreement violated |
 | `Reconfig_canary_earlyDecommission` | decommissioning without the gate | Recoverability violated |
 | `Reconfig_canary_installTruncates` | snapshot install discards log entries above the snapshot | Recoverability violated |
+| `Reconfig_ephemeral` | memory-only: every failure permanent, the repair-window budget, remove-first replacement | passes (1.26M states) |
+| `Reconfig_canary_draftBudget` | the repair window closes once no lost replica is in the newest configuration | Recoverability violated |
 
 The abstractions are explained in each spec's header comment. Each one is
 sound for the properties checked. What is **not** model-checked:

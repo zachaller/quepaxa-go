@@ -2,7 +2,6 @@ package sim
 
 import (
 	"fmt"
-	"slices"
 
 	quepaxa "github.com/zachaller/quepaxa-go"
 	"github.com/zachaller/quepaxa-go/qpb"
@@ -14,6 +13,7 @@ type replica struct {
 	id   qpb.ReplicaID
 	uuid uint64
 	up   bool
+	dead bool // destroyed for good (ephemeral mode)
 	gen  uint64
 	rn   *quepaxa.RawNode
 	app  *app
@@ -102,13 +102,14 @@ func (s *Sim) start(r *replica) {
 	}
 	r.app = a
 	cfg := quepaxa.Config{
-		ID:      r.id,
-		UUID:    r.uuid,
-		Storage: r,
-		Applied: applied,
-		Rand:    quepaxa.NewSeededRand(s.rng.Uint64()),
-		Tracer:  tracer{r},
-		Knobs:   s.p.Knobs,
+		ID:        r.id,
+		UUID:      r.uuid,
+		Storage:   r,
+		Applied:   applied,
+		Rand:      quepaxa.NewSeededRand(s.rng.Uint64()),
+		Tracer:    tracer{r},
+		Knobs:     s.p.Knobs,
+		Ephemeral: s.p.Ephemeral,
 	}
 	if s.p.Tweak != nil {
 		s.p.Tweak(&cfg)
@@ -131,6 +132,20 @@ func (s *Sim) crash(r *replica) {
 	r.gen++
 	r.rn = nil
 	r.unsynced = nil // unsynced writes are lost
+	if s.p.Ephemeral {
+		// Memory-only: everything is lost and the process never returns,
+		// unless the canary restarts it empty under the same ID.
+		r.hs, r.snap = qpb.HardState{}, nil
+		clear(r.decisions)
+		clear(r.rec)
+		r.lastCompact = 0
+		if s.p.SameIDRestart && s.chaos && !s.retired[r.id] {
+			s.schedule(&event{at: s.now + s.between(s.p.RestartMinMs, s.p.RestartMaxMs), kind: evRestart, rep: r.id, gen: r.gen})
+			return
+		}
+		r.dead = true
+		return
+	}
 	if s.chaos {
 		s.schedule(&event{at: s.now + s.between(s.p.RestartMinMs, s.p.RestartMaxMs), kind: evRestart, rep: r.id, gen: r.gen})
 	}
@@ -420,27 +435,7 @@ func (s *Sim) churn() {
 			learner = &c.Members[i]
 		}
 	}
-	// Decommission removed replicas that are safe to destroy.
-	for _, id := range sortedIDs(s.reps) {
-		if s.retired[id] {
-			continue
-		}
-		if _, ok := c.Member(id); ok {
-			continue
-		}
-		if !slices.Contains(c.Removed, id) {
-			continue
-		}
-		if ok, _ := member.rn.SafeToDecommission(id); ok {
-			r := s.reps[id]
-			s.logf("decommission %d", id)
-			if r.up {
-				s.crash(r)
-			}
-			s.retired[id] = true
-			r.decisions, r.rec, r.snap = nil, nil, nil
-		}
-	}
+	s.retireSafe(member, &c)
 	propose := func(cc qpb.ConfChange) {
 		s.guard(member, func() { _, _ = member.rn.ProposeConfChange(cc) })
 		s.drain(member)

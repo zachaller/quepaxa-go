@@ -97,8 +97,11 @@ type RawNode struct {
 	msgs, msgsAfter, localAfter []qpb.Message
 	rd                          *readyState
 
-	tuner       tuner
-	bindPending bool
+	tuner  tuner
+	bindAt uint64 // tick of the last BindUUID proposal, 0 if none
+	// gateHeld: tick at which each removed member's decommission gate was
+	// first seen to hold here.
+	gateHeld map[qpb.ReplicaID]uint64
 }
 
 // NewRawNode creates a replica from its durable state. The new incarnation
@@ -127,6 +130,7 @@ func NewRawNode(cfg Config) (*RawNode, error) {
 		decided:      map[uint64]qpb.Proposal{},
 		durable:      map[uint64]struct{}{},
 		decidedBatch: map[qpb.BatchID]struct{}{},
+		gateHeld:     map[qpb.ReplicaID]uint64{},
 		props:        map[uint64]*proposer{},
 		work:         map[qpb.BatchID]*workItem{},
 		open:         map[uint64]uint64{},
@@ -258,6 +262,9 @@ func (rn *RawNode) Tick() {
 			}
 		}
 	}
+	if rn.now%64 == 0 {
+		rn.prunePeers()
+	}
 	rn.tuner.tick(rn)
 	rn.maybeBindUUID()
 	rn.maybePropose()
@@ -274,8 +281,50 @@ func (rn *RawNode) heartbeatTargets() []qpb.ReplicaID {
 	for _, m := range rn.confs.at(rn.commit + 1).Members {
 		set[m.ID] = struct{}{}
 	}
+	// A removed member gets no heartbeats once the removal is effective, yet
+	// it waits for SafeToDecommission, which needs peers' watermarks. Keep
+	// telling it ours until the gate holds here, and for a while after: the
+	// heartbeats sent before may carry an older watermark, so the leaver
+	// could otherwise wait forever on an idle cluster.
+	for id := range rn.confs.removedAt {
+		if ok, _ := rn.SafeToDecommission(id); ok {
+			at, seen := rn.gateHeld[id]
+			if !seen {
+				rn.gateHeld[id] = rn.now
+				at = rn.now
+			}
+			if rn.now >= at+4*uint64(rn.cfg.SuspectTicks) {
+				continue
+			}
+		}
+		set[id] = struct{}{}
+	}
 	delete(set, rn.id)
 	return sortedKeys(set)
+}
+
+// prunePeers forgets peers that are neither members nor removed members still
+// awaiting the decommission gate, so per-peer state stays bounded when
+// members come and go.
+func (rn *RawNode) prunePeers() {
+	if rn.confs.empty() {
+		return
+	}
+	keep := map[qpb.ReplicaID]struct{}{}
+	for _, id := range rn.heartbeatTargets() {
+		keep[id] = struct{}{}
+	}
+	for id := range rn.peers {
+		if _, ok := keep[id]; !ok && id != rn.fetchPeer {
+			delete(rn.peers, id)
+		}
+	}
+	rn.tuner.prune(rn.confs.latest())
+	for id := range rn.gateHeld {
+		if _, ok := rn.confs.removedAt[id]; !ok {
+			delete(rn.gateHeld, id)
+		}
+	}
 }
 
 // Step processes a message from a peer.
@@ -447,6 +496,13 @@ func (rn *RawNode) derive(to uint64, emit bool) []CommittedEntry {
 		}
 		for _, b := range p.Value.Batches {
 			delete(rn.decidedBatch, b.ID)
+			// Only members propose. A batch from a replica that is no
+			// longer a member (it was removed after proposing, or is a
+			// stale forward) is dropped; the decision is a pure function
+			// of the decided prefix, so every replica drops it.
+			if !rn.originMember(b.ID.Origin) {
+				continue
+			}
 			if !rn.dedup.admit(b.ID) && !noDedup {
 				continue
 			}
@@ -459,6 +515,11 @@ func (rn *RawNode) derive(to uint64, emit bool) []CommittedEntry {
 					} else {
 						ce.ConfChange = &cc
 						ce.Effective, ce.ConfErr = rn.confs.apply(k, cc)
+						if ce.ConfErr == nil && cc.Type == qpb.ConfRemove {
+							// Its batches are no longer admitted and its ID
+							// never returns, so its dedup state is dead.
+							delete(rn.dedup.origins, cc.ID)
+						}
 					}
 				}
 				if emit {
@@ -483,16 +544,45 @@ func (rn *RawNode) checkIdentity() {
 	}
 }
 
-// maybeBindUUID proposes binding this replica's storage UUID to its ID.
+// originMember reports whether batches from origin are admitted: it is a
+// member of the newest derived configuration.
+func (rn *RawNode) originMember(origin qpb.ReplicaID) bool {
+	if rn.confs.empty() {
+		return true
+	}
+	_, ok := rn.confs.latest().Member(origin)
+	return ok
+}
+
+// batchDone reports whether a batch is applied or can never be: dedup says
+// so, or its origin has been removed (its batches are no longer admitted).
+func (rn *RawNode) batchDone(id qpb.BatchID) bool {
+	if rn.dedup.done(id) {
+		return true
+	}
+	return !rn.confs.empty() && rn.confs.latest().WasMember(id.Origin)
+}
+
+// Removed reports whether this replica was a member and has been removed.
+func (rn *RawNode) Removed() bool {
+	return !rn.confs.empty() && rn.confs.latest().WasMember(rn.id)
+}
+
+// maybeBindUUID proposes binding this replica's storage UUID to its ID, and
+// proposes again if the binding has not appeared after a while (a proposal
+// can be lost, for example when its origin restarts).
 func (rn *RawNode) maybeBindUUID() {
-	if rn.cfg.UUID == 0 || rn.bindPending || !rn.incDurable || rn.confs.empty() {
+	if rn.cfg.UUID == 0 || !rn.incDurable || rn.confs.empty() {
 		return
 	}
 	m, ok := rn.confs.latest().Member(rn.id)
 	if !ok || m.UUID != 0 {
 		return
 	}
-	rn.bindPending = true
+	if rn.bindAt != 0 && rn.now < rn.bindAt+uint64(4*rn.cfg.SuspectTicks) {
+		return
+	}
+	rn.bindAt = rn.now
 	_, _ = rn.ProposeConfChange(qpb.ConfChange{Type: qpb.ConfBindUUID, ID: rn.id, UUID: rn.cfg.UUID})
 }
 
@@ -506,6 +596,9 @@ func (rn *RawNode) Propose(entries ...qpb.Entry) (qpb.BatchID, error) {
 	}
 	if rn.confs.empty() {
 		return qpb.BatchID{}, ErrNoConfig
+	}
+	if rn.Removed() {
+		return qpb.BatchID{}, ErrRemoved
 	}
 	rn.batchSeq++
 	b := qpb.Batch{ID: qpb.BatchID{Origin: rn.id, Incarnation: rn.hs.Incarnation, Seq: rn.batchSeq}, Entries: entries}
@@ -522,6 +615,10 @@ func (rn *RawNode) Propose(entries ...qpb.Entry) (qpb.BatchID, error) {
 // can never be applied, for a batch of an older incarnation of its origin).
 // After a snapshot install, batches applied within the snapshot are never
 // emitted as committed entries; use this to settle their proposers.
+//
+// Once a member is removed its deduplication state is dropped, so this
+// reports false for its batches; a removed replica uses Removed instead to
+// settle its own proposals (they can no longer be applied).
 func (rn *RawNode) BatchApplied(id qpb.BatchID) bool { return rn.dedup.done(id) }
 
 // ProposeConfChange submits a configuration change.

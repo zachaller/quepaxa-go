@@ -53,6 +53,13 @@ type Profile struct {
 	// Simulator-level canaries.
 	SkipFsync       bool // send MessagesAfterSync before persisting
 	RecorderAmnesia bool // never persist recorder state
+	// Ephemeral: memory-only members (see ephemeral.go). A crash destroys
+	// a replica; a supervisor replaces it under a new ID. CrashRate sets
+	// how often the budgeted fault injector tries to destroy one.
+	Ephemeral bool
+	// Ephemeral-mode canaries.
+	DraftBudget   bool // close the repair window too early
+	SameIDRestart bool // restart a destroyed replica empty under its old ID
 	// ChaosFraction of Duration has faults; the rest heals and converges.
 	ChaosFraction float64
 	// OnTrace, if set, observes every protocol trace event (trace export).
@@ -122,6 +129,7 @@ const (
 	evHeal
 	evChurn
 	evEndChaos
+	evSupervise
 )
 
 type event struct {
@@ -180,6 +188,13 @@ type Sim struct {
 	slotConfig map[uint64]string
 	inc        map[qpb.ReplicaID]uint64
 	retired    map[qpb.ReplicaID]bool // removed and decommissioned
+
+	// Ephemeral mode.
+	windowLosses int             // voters lost in the current repair window
+	pending      *qpb.ConfChange // proposed, not yet seen applied
+	pendingAt    int64
+	rollDue      bool // a graceful replacement is due
+	rolling      bool // a graceful replacement is in progress
 
 	violations []string
 	th         hash.Hash64
@@ -257,6 +272,9 @@ func (s *Sim) run() {
 	if p.ChurnEveryMs > 0 {
 		s.schedule(&event{at: p.ChurnEveryMs, kind: evChurn})
 	}
+	if p.Ephemeral {
+		s.schedule(&event{at: 100, kind: evSupervise})
+	}
 	chaosEnd := int64(float64(p.Duration) * p.ChaosFraction)
 	s.schedule(&event{at: chaosEnd, kind: evEndChaos})
 
@@ -321,7 +339,7 @@ func (s *Sim) handle(e *event) {
 			s.crash(r)
 		}
 	case evRestart:
-		if r := s.reps[e.rep]; r != nil && !r.up && !s.retired[r.id] && r.gen == e.gen {
+		if r := s.reps[e.rep]; r != nil && !r.up && !s.retired[r.id] && !r.dead && r.gen == e.gen {
 			s.start(r)
 		}
 	case evPartition:
@@ -329,16 +347,23 @@ func (s *Sim) handle(e *event) {
 		s.schedule(&event{at: s.now + 100, kind: evPartition})
 	case evHeal:
 		delete(s.blocks, [2]qpb.ReplicaID{e.rep, e.to})
+	case evSupervise:
+		s.supervise()
+		s.schedule(&event{at: s.now + 100, kind: evSupervise})
 	case evChurn:
 		if s.chaos {
-			s.churn()
+			if s.p.Ephemeral {
+				s.rollDue = true
+			} else {
+				s.churn()
+			}
 			s.schedule(&event{at: s.now + s.between(s.p.ChurnEveryMs/2, 3*s.p.ChurnEveryMs/2), kind: evChurn})
 		}
 	case evEndChaos:
 		s.chaos = false
 		clear(s.blocks)
 		for _, id := range sortedIDs(s.reps) {
-			if r := s.reps[id]; !r.up && !s.retired[id] {
+			if r := s.reps[id]; !r.up && !s.retired[id] && !r.dead {
 				s.start(r)
 			}
 		}
@@ -386,7 +411,11 @@ func (s *Sim) faultClock() {
 			}
 		}
 	}
-	if s.p.CrashRate > 0 && s.fires(s.p.CrashRate) {
+	if s.p.Ephemeral {
+		if s.p.CrashRate > 0 && s.fires(s.p.CrashRate) {
+			s.injectPermanentCrash()
+		}
+	} else if s.p.CrashRate > 0 && s.fires(s.p.CrashRate) {
 		var up []*replica
 		for _, id := range live {
 			if s.reps[id].up {
@@ -511,7 +540,7 @@ func (s *Sim) finalChecks() {
 		// Liveness: operations submitted after healing to a replica that
 		// stayed up must be applied.
 		if o.at > healAt+500 && o.at < stopAt && !ref.app.Ops[id] {
-			if r := s.reps[o.origin]; r.up && r.rn.Incarnation() == o.batch.Incarnation {
+			if r := s.reps[o.origin]; r.up && r.rn.Incarnation() == o.batch.Incarnation && !s.latestConfig().WasMember(o.origin) {
 				st := r.rn.Status()
 				s.logf("origin replica status: %+v", st)
 				s.logf("reference replica status: %+v", ref.rn.Status())
@@ -522,6 +551,19 @@ func (s *Sim) finalChecks() {
 	}
 	if s.stats.Acked == 0 {
 		s.violate("liveness: nothing was acknowledged")
+	}
+	if s.p.Ephemeral {
+		// The supervisor restored a full, live configuration.
+		c := s.latestConfig()
+		if len(c.Voters()) != s.p.Replicas {
+			s.violate("liveness: the cluster ended with voters %v, want %d", c.Voters(), s.p.Replicas)
+		}
+		for _, m := range c.Members {
+			if r := s.reps[m.ID]; r == nil || !r.up {
+				s.violate("liveness: member %d of the final configuration is down", m.ID)
+				return
+			}
+		}
 	}
 }
 

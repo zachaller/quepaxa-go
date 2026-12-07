@@ -72,6 +72,12 @@ var (
 	// here. The outcome is "applied"; retry an idempotent request (for
 	// example within a client session) to read its result.
 	ErrResultCompacted = errors.New("node: proposal applied, but its result was compacted")
+	// ErrRemoved: this replica has been removed from the cluster. A
+	// proposal that fails with it was not applied and never will be.
+	ErrRemoved = quepaxa.ErrRemoved
+	// ErrOutcomeUnknown: this replica learned of its own removal from a
+	// snapshot, which does not say whether the proposal was applied first.
+	ErrOutcomeUnknown = errors.New("node: removed from the cluster; whether the proposal was applied is unknown")
 )
 
 // Result is the outcome of a proposal.
@@ -80,6 +86,8 @@ type Result struct {
 	Entry quepaxa.CommittedEntry
 	// Compacted: applied within an installed snapshot; Value is unknown.
 	Compacted bool
+
+	err error
 }
 
 type pending struct {
@@ -108,6 +116,7 @@ type Node struct {
 	waiting  []chan error // readers not yet covered by a barrier
 	lastSnap uint64
 	lastConf string
+	removed  bool // this replica has seen its own removal
 }
 
 // Start boots a replica from its storage and starts its goroutine.
@@ -200,6 +209,9 @@ func (n *Node) submit(ctx context.Context, e qpb.Entry) (Result, error) {
 	}
 	select {
 	case r := <-p.done:
+		if r.err != nil {
+			return Result{}, r.err
+		}
 		if r.Compacted {
 			return r, ErrResultCompacted
 		}
@@ -382,7 +394,7 @@ func (n *Node) propose(first *pending) {
 	bid, err := n.rn.Propose(entries...)
 	if err != nil {
 		for _, p := range live {
-			p.done <- Result{}
+			p.done <- Result{err: err}
 		}
 		n.logger.Debug("propose failed", "err", err)
 		return
@@ -454,8 +466,12 @@ func (n *Node) handleReady() error {
 		if rd.InstallSnapshot {
 			n.settleCompacted(rd.Snapshot.Meta.Index)
 		}
-		if confChanged {
+		if confChanged || rd.InstallSnapshot {
 			n.notifyConfig()
+		}
+		if n.rn.Removed() {
+			n.settleRemoved(rd.InstallSnapshot && !n.removed)
+			n.removed = true
 		}
 		if rd.CommitIndex >= n.lastSnap+n.cfg.SnapshotEvery {
 			data, err := n.cfg.StateMachine.Snapshot()
@@ -489,6 +505,29 @@ func (n *Node) settleCompacted(index uint64) {
 			}
 			delete(n.readers, bid)
 		}
+	}
+}
+
+// settleRemoved fails every proposal and read barrier still waiting once
+// this replica has been removed: its batches are no longer admitted. If
+// the removal arrived in a snapshot, a waiting proposal may have been
+// applied before it, and the snapshot no longer says which.
+func (n *Node) settleRemoved(viaSnapshot bool) {
+	err := ErrRemoved
+	if viaSnapshot {
+		err = ErrOutcomeUnknown
+	}
+	for bid, fs := range n.futures {
+		for _, p := range fs {
+			p.done <- Result{err: err}
+		}
+		delete(n.futures, bid)
+	}
+	for bid, rs := range n.readers {
+		for _, r := range rs {
+			r <- ErrRemoved
+		}
+		delete(n.readers, bid)
 	}
 }
 

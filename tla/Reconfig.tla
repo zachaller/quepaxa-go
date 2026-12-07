@@ -46,6 +46,19 @@
 (*                       treated as non-ConfChanges)                       *)
 (*   "installTruncates"  snapshot install also deletes the slots the       *)
 (*                       installing replica holds above the snapshot index *)
+(*                                                                         *)
+(* BUDGET bounds the disk losses (permanent failures):                     *)
+(*   "static"  at most f members of any configuration, ever (disk-backed  *)
+(*             replicas, where a crash keeps the disk)                     *)
+(*   "window"  memory-only replicas, where every failure is permanent:    *)
+(*             at most f(InitConfig) members per repair window, and the   *)
+(*             window closes only when the cluster is settled: the newest *)
+(*             configuration governs every undecided slot, a majority of  *)
+(*             it holds every slot before that, all its voters are alive  *)
+(*             and it is back to the size of InitConfig.  This is the rule *)
+(*             the memory-only mode documents.                             *)
+(*   "draft"   a canary: the window closes as soon as the newest          *)
+(*             configuration contains no lost replica                      *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -55,13 +68,15 @@ CONSTANTS
     ConfChanges,   \* set of voter sets a ConfChange may install
     MaxSlot,       \* slots are 1..MaxSlot
     Alpha,         \* reconfiguration window
-    CANARY         \* see above
+    CANARY,        \* see above
+    BUDGET         \* see above
 
 ASSUME /\ InitConfig \subseteq Replicas
        /\ ConfChanges \subseteq SUBSET Replicas
        /\ MaxSlot \in Nat \ {0}
        /\ Alpha \in Nat \ {0}
        /\ CANARY \in {"none", "earlyDecommission", "noAlphaWait", "installTruncates"}
+       /\ BUDGET \in {"static", "window", "draft"}
 
 Slots   == 1..MaxSlot
 AllCfgs == {InitConfig} \cup ConfChanges
@@ -84,9 +99,10 @@ VARIABLES
     decom,     \* decommissioned replicas (storage gone forever)
     lost,      \* replicas that lost their disk (gone for good)
     inst,      \* inst[k]: set of <<voters, value>> decided for slot k (ghost)
-    chosen     \* chosen[k]: first value decided for slot k, Nil if none (ghost)
+    chosen,    \* chosen[k]: first value decided for slot k, Nil if none (ghost)
+    wl         \* disk losses in the current repair window (BUDGET # "static")
 
-vars == <<wm, ext, rwm, decom, lost, inst, chosen>>
+vars == <<wm, ext, rwm, decom, lost, inst, chosen, wl>>
 
 TypeOK ==
     /\ wm \in [Replicas -> 0..MaxSlot]
@@ -96,6 +112,7 @@ TypeOK ==
     /\ lost \subseteq Replicas
     /\ inst \in [Slots -> SUBSET (AllCfgs \X Vals)]
     /\ chosen \in [Slots -> Vals \cup {Nil}]
+    /\ wl \in Nat
 
 Init ==
     /\ wm = [r \in Replicas |-> 0]
@@ -105,6 +122,7 @@ Init ==
     /\ lost = {}
     /\ inst = [k \in Slots |-> {}]
     /\ chosen = [k \in Slots |-> Nil]
+    /\ wl = 0
 
 -----------------------------------------------------------------------------
 (* A replica's knowledge *)
@@ -177,7 +195,7 @@ Decide(r, k, v) ==
                                IF x \in Q /\ top(x) > rwm[x] THEN top(x) ELSE rwm[x]]
        /\ inst' = [inst EXCEPT ![k] = @ \cup {<<C, v>>}]
        /\ chosen' = [chosen EXCEPT ![k] = IF @ = Nil THEN v ELSE @]
-    /\ UNCHANGED <<decom, lost>>
+    /\ UNCHANGED <<decom, lost, wl>>
 
 (* Log catch-up: r copies its first missing slot from a live peer.        *)
 (* (Out-of-order holdings still arise from Decide, which stores at an     *)
@@ -187,7 +205,7 @@ Learn(r) ==
     /\ wm[r] < MaxSlot
     /\ \E s \in Replicas \ {r} : Alive(s) /\ Known(s, wm[r] + 1)
     /\ Hold(r, wm[r], ext[r] \cup {wm[r] + 1})
-    /\ UNCHANGED <<decom, lost, inst, chosen>>
+    /\ UNCHANGED <<decom, lost, inst, chosen, wl>>
 
 (* r installs a snapshot from live peer s, cut at s's watermark.  It      *)
 (* keeps what it holds above the snapshot index (canary: deletes it).     *)
@@ -196,19 +214,52 @@ Install(r) ==
     /\ \E s \in Replicas \ {r} :
          /\ Alive(s) /\ wm[s] > wm[r]
          /\ Hold(r, wm[s], IF CANARY = "installTruncates" THEN {} ELSE ext[r])
-    /\ UNCHANGED <<decom, lost, inst, chosen>>
+    /\ UNCHANGED <<decom, lost, inst, chosen, wl>>
+
+(* The newest decided configuration change, as a slot (0: none).          *)
+LastConfSlot == Max({0} \cup {i \in Slots : chosen[i].t = "C"})
+LatestCfg    == IF LastConfSlot = 0 THEN InitConfig ELSE chosen[LastConfSlot].c
+LatestEff    == IF LastConfSlot = 0 THEN 1 ELSE LastConfSlot + Alpha
+
+(* The repair window may close (BUDGET "window"); see the header.          *)
+Settled ==
+    /\ \A k \in 1..(LatestEff - 1) : k <= MaxSlot => chosen[k] # Nil
+    /\ \E M \in Majorities(LatestCfg) :
+         \A m \in M : Alive(m) /\ wm[m] >= LatestEff - 1
+    /\ \A v \in LatestCfg : Alive(v)
+    /\ Cardinality(LatestCfg) = Cardinality(InitConfig)
+
+(* Draft rule (canary): no lost replica in the newest configuration.       *)
+DraftSettled == \A v \in LatestCfg : v \notin lost
+
+(* A replica that was never a member holds nothing; losing it is free.     *)
+EverMember(r) == r \in InitConfig \/ \E i \in Slots : chosen[i].t = "C" /\ r \in chosen[i].c
 
 (* r loses its disk.  The implementation detects the replaced storage     *)
 (* (storage UUID) and the replica halts; it may only rejoin under a new   *)
-(* id, so here it is simply gone.  At most f members of any configuration *)
-(* lose their disk.                                                        *)
+(* id, so here it is simply gone.  BUDGET bounds how many may be lost.    *)
 DiskLoss(r) ==
     /\ Alive(r)
-    /\ \A C \in AllCfgs : Cardinality((lost \cup {r}) \cap C) <= F(C)
+    /\ CASE BUDGET = "static" ->
+              /\ \A C \in AllCfgs : Cardinality((lost \cup {r}) \cap C) <= F(C)
+              /\ UNCHANGED wl
+         [] OTHER ->
+              IF EverMember(r)
+              THEN /\ wl < F(InitConfig)
+                   /\ wl' = wl + 1
+              ELSE UNCHANGED wl
     /\ lost' = lost \cup {r}
     /\ wm' = [wm EXCEPT ![r] = 0]
     /\ ext' = [ext EXCEPT ![r] = {}]
     /\ UNCHANGED <<rwm, decom, inst, chosen>>
+
+(* The repair window closes.                                               *)
+CloseWindow ==
+    /\ wl > 0
+    /\ \/ BUDGET = "window" /\ Settled
+       \/ BUDGET = "draft" /\ DraftSettled
+    /\ wl' = 0
+    /\ UNCHANGED <<wm, ext, rwm, decom, lost, inst, chosen>>
 
 (* Decommission gate for a member removed by the ConfChange decided at    *)
 (* slot i (effective slot e = i + Alpha): a majority of config(e) has     *)
@@ -230,11 +281,12 @@ Decommission(x) ==
     /\ decom' = decom \cup {x}
     /\ wm' = [wm EXCEPT ![x] = 0]
     /\ ext' = [ext EXCEPT ![x] = {}]
-    /\ UNCHANGED <<rwm, lost, inst, chosen>>
+    /\ UNCHANGED <<rwm, lost, inst, chosen, wl>>
 
 Next ==
     \/ \E r \in Replicas, k \in Slots, v \in Vals : Decide(r, k, v)
     \/ \E r \in Replicas : Learn(r) \/ Install(r) \/ DiskLoss(r) \/ Decommission(r)
+    \/ CloseWindow
 
 Spec == Init /\ [][Next]_vars
 

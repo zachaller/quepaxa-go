@@ -339,3 +339,42 @@ func TestStopFailsPending(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestRemovedFailsPending: a proposal waiting at a replica that is then
+// removed fails with ErrRemoved (it can never be applied), and later
+// proposals there fail at once.
+func TestRemovedFailsPending(t *testing.T) {
+	c := newCluster(t, 4)
+	cx := ctx(t)
+	if _, err := c.nodes[1].Propose(cx, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	// Replica 4 still hears the others, but nothing it sends arrives.
+	for _, o := range []qpb.ReplicaID{1, 2, 3} {
+		c.net.Block(4, o)
+	}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := c.nodes[4].Propose(context.Background(), []byte("stuck"))
+		errc <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if _, err := c.nodes[1].ProposeConfChange(cx, qpb.ConfChange{Type: qpb.ConfRemove, ID: 4}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errc:
+		if !errors.Is(err, ErrRemoved) {
+			t.Fatalf("got %v, want ErrRemoved", err)
+		}
+	case <-time.After(10 * time.Second):
+		c.dump()
+		t.Fatal("pending proposal not failed after the removal")
+	}
+	if _, err := c.nodes[4].Propose(cx, []byte("later")); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("propose after removal: got %v, want ErrRemoved", err)
+	}
+	if err := c.nodes[4].ReadBarrier(cx); !errors.Is(err, ErrRemoved) {
+		t.Fatalf("read barrier after removal: got %v, want ErrRemoved", err)
+	}
+}

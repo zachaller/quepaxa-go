@@ -71,7 +71,24 @@ func profiles() []Profile {
 	adaptive.Params.EpochLength = 16
 	adaptive.Params.Alpha = 4
 
-	return []Profile{calm, base, five, lossy, crashy, compacting, churn, churn5, rr, adaptive}
+	return []Profile{calm, base, five, lossy, crashy, compacting, churn, churn5, rr, adaptive,
+		ephemeralProfile(base, 3), ephemeralProfile(base, 5)}
+}
+
+// ephemeralProfile: memory-only members. Crashes are permanent and spend
+// the repair budget; a supervisor replaces members and rolls the cluster.
+func ephemeralProfile(base Profile, n int) Profile {
+	p := base
+	p.Name = "ephemeral"
+	if n != 3 {
+		p.Name = fmt.Sprintf("ephemeral-%d", n)
+	}
+	p.Replicas = n
+	p.Ephemeral = true
+	p.CrashRate, p.CrashMidReadyRate = 0.5, 0
+	p.ChurnEveryMs = 3000
+	p.Params.Alpha = 4
+	return p
 }
 
 func TestSim(t *testing.T) {
@@ -207,6 +224,20 @@ func canaries() []canary {
 			p.Params.Alpha = 6
 			p.MaxLatency = 60
 		}),
+		{name: "ephemeral-draft-budget", seeds: 60, profile: func() Profile {
+			p := ephemeralProfile(DefaultProfile(), 3)
+			p.Name, p.Duration = "ephemeral-draft-budget", 30_000
+			p.DraftBudget = true
+			p.CrashRate = 3
+			return p
+		}},
+		{name: "ephemeral-same-id-restart", seeds: 60, profile: func() Profile {
+			p := ephemeralProfile(DefaultProfile(), 3)
+			p.Name, p.Duration = "ephemeral-same-id-restart", 30_000
+			p.SameIDRestart = true
+			p.CrashRate = 1
+			return p
+		}},
 		knob("no-step-echo", quepaxa.TestingKnobs{NoStepEcho: true}, func(p *Profile) {
 			p.DupRate, p.MaxLatency = 0.3, 120
 			p.Tweak = func(c *quepaxa.Config) { c.HedgeTicks = 1 }

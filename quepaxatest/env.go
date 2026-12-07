@@ -7,7 +7,7 @@
 //
 // Commands:
 //
-//	add-nodes n=3 [alpha=8] [policy=static|round-robin|adaptive] [epoch=0]
+//	add-nodes n=3 [alpha=8] [policy=static|round-robin|adaptive] [epoch=0] [ephemeral=true]
 //	add-learner id=4 [via=1]          start an empty replica and propose AddLearner at `via`
 //	propose id=1 data=x               submit an entry at a replica
 //	propose-conf-change id=1 type=promote|remove|add-learner target=4
@@ -15,6 +15,7 @@
 //	deliver-msgs [id...] [drop=1,2]   deliver queued messages to replicas (dropping from listed senders)
 //	drop from=1 [to=2]                discard queued messages
 //	stabilize [id...]                 process-ready and deliver-msgs until nothing is left
+//	settle [id...] [n=1]              n times: tick, then stabilize, printing nothing
 //	tick [id...] [n=1]                advance logical time
 //	run [id...] [n=1]                 n times: tick, then stabilize (heartbeats are never printed)
 //	crash id=1                        drop the replica's volatile state (storage keeps what was persisted)
@@ -23,6 +24,7 @@
 //	status id=1                       print status
 //	log id=1                          print applied entries
 //	safe-to-decommission id=1 target=3
+//	conf id=1                         print the latest and effective configs, and whether settled
 package quepaxatest
 
 import (
@@ -46,6 +48,8 @@ type Env struct {
 	inbox   map[qpb.ReplicaID][]qpb.Message
 	out     *bytes.Buffer
 	initial qpb.Config
+	// ephemeral: replicas run with Config.Ephemeral.
+	ephemeral bool
 }
 
 type node struct {
@@ -96,6 +100,26 @@ func (e *Env) Handle(t *testing.T, d *datadriven.TestData) string {
 			}
 			e.stabilize(e.ids(d))
 		}
+	case "settle":
+		out := e.out
+		e.out = &bytes.Buffer{}
+		for i := 0; i < intArg(d, "n", 1); i++ {
+			for _, id := range e.ids(d) {
+				if nd := e.nodes[id]; nd.rn != nil {
+					nd.rn.Tick()
+				}
+			}
+			e.stabilize(e.ids(d))
+		}
+		if strings.Contains(e.out.String(), "did not converge") {
+			fmt.Fprintf(out, "stabilize did not converge")
+		}
+		e.out = out
+	case "conf":
+		id := qpb.ReplicaID(intArg(d, "id", 0))
+		rn := e.nodes[id].rn
+		s := rn.Status()
+		fmt.Fprintf(e.out, "latest: %s max-id=%d\neffective: %s\nsettled=%v removed=%v", s.Config, s.Config.HighestID(), s.Effective, s.Settled, rn.Removed())
 	case "tick":
 		n := intArg(d, "n", 1)
 		for i := 0; i < n; i++ {
@@ -155,6 +179,7 @@ func (e *Env) Handle(t *testing.T, d *datadriven.TestData) string {
 func (e *Env) addNodes(d *datadriven.TestData) error {
 	n := intArg(d, "n", 3)
 	e.params = qpb.ClusterParams{Alpha: uint64(intArg(d, "alpha", 8)), EpochLength: uint64(intArg(d, "epoch", 0))}
+	e.ephemeral = strArg(d, "ephemeral", "false") == "true"
 	switch strArg(d, "policy", "static") {
 	case "round-robin":
 		e.params.Policy = qpb.PolicyRoundRobin
@@ -212,6 +237,7 @@ func (e *Env) boot(nd *node) error {
 		Applied:      applied,
 		Rand:         quepaxa.NewSeededRand(uint64(nd.id)*1000 + nd.boots),
 		DisableTuner: true,
+		Ephemeral:    e.ephemeral,
 	})
 	if err != nil {
 		return err

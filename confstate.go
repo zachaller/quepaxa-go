@@ -55,7 +55,7 @@ func (h *confHistory) alpha() uint64 { return h.entries[0].Config.Params.Alpha }
 var (
 	ErrConfMember    = errors.New("replica is already a member")
 	ErrConfNotMember = errors.New("replica is not a member")
-	ErrConfRemoved   = errors.New("replica ID was removed and cannot be reused")
+	ErrConfIDReused  = errors.New("replica ID is not above every ID ever used, and IDs are never reused")
 	ErrConfLastVoter = errors.New("cannot remove the last voter")
 	ErrConfState     = errors.New("change does not apply in the current state")
 	ErrConfBadOrder  = errors.New("hedge order must list every voter exactly once")
@@ -75,8 +75,8 @@ func (h *confHistory) apply(slot uint64, cc qpb.ConfChange) (uint64, error) {
 		if _, ok := next.Member(cc.ID); ok {
 			return 0, ErrConfMember
 		}
-		if slices.Contains(next.Removed, cc.ID) {
-			return 0, ErrConfRemoved
+		if cc.ID <= next.HighestID() {
+			return 0, fmt.Errorf("%w: %d <= %d", ErrConfIDReused, cc.ID, next.HighestID())
 		}
 		next.Members = append(next.Members, qpb.Member{ID: cc.ID, UUID: cc.UUID, Learner: true, Context: slices.Clone(cc.Context)})
 		sortMembers(next.Members)
@@ -100,7 +100,6 @@ func (h *confHistory) apply(slot uint64, cc qpb.ConfChange) (uint64, error) {
 		}
 		next.Members = slices.Delete(next.Members, i, i+1)
 		next.HedgeOrder = slices.DeleteFunc(next.HedgeOrder, func(id qpb.ReplicaID) bool { return id == cc.ID })
-		next.Removed = append(next.Removed, cc.ID)
 	case qpb.ConfBindUUID:
 		i := memberIndex(next.Members, cc.ID)
 		if i < 0 {
@@ -122,6 +121,9 @@ func (h *confHistory) apply(slot uint64, cc qpb.ConfChange) (uint64, error) {
 	default:
 		return 0, fmt.Errorf("%w: unknown change type %d", ErrConfState, cc.Type)
 	}
+	// The high-water mark only grows: it covers every member of cur and next,
+	// so a removed member's ID can never be added again.
+	next.MaxID = max(cur.HighestID(), next.HighestID())
 	eff := slot + h.alpha()
 	last := &h.entries[len(h.entries)-1]
 	if last.Effective == eff {
@@ -164,6 +166,11 @@ func (h *confHistory) export(from uint64) []qpb.ConfigAt {
 }
 
 // prune drops configurations that cannot govern any slot >= from.
+//
+// It also forgets removals that took effect at or before the oldest kept
+// configuration. removalEffective then answers with that configuration's
+// first slot, which is no earlier than the true one, so decisions based on it
+// stay conservative; and removedAt stays bounded by the kept history.
 func (h *confHistory) prune(from uint64) {
 	start := 0
 	for i := range h.entries {
@@ -174,6 +181,25 @@ func (h *confHistory) prune(from uint64) {
 	if start > 0 {
 		h.entries = slices.Delete(h.entries, 0, start)
 	}
+	for id, e := range h.removedAt {
+		if e <= h.entries[0].Effective {
+			delete(h.removedAt, id)
+		}
+	}
+}
+
+// removalEffective returns the first slot not governed by a configuration
+// containing id, for a replica that was a member and has been removed. For a
+// removal older than the kept history it returns the oldest kept
+// configuration's first slot, which is at or after the true one.
+func (h *confHistory) removalEffective(id qpb.ReplicaID) (uint64, bool) {
+	if !h.latest().WasMember(id) {
+		return 0, false
+	}
+	if e, ok := h.removedAt[id]; ok {
+		return e, true
+	}
+	return h.entries[0].Effective, true
 }
 
 func memberIndex(ms []qpb.Member, id qpb.ReplicaID) int {
