@@ -57,6 +57,15 @@ func startCluster(t *testing.T, n int) []*member {
 		}
 		wg.Wait()
 	})
+	// Run attaches each store to its member asynchronously: wait until every
+	// store serves a linearizable read, so tests never see ErrNotRunning.
+	rctx := tctx(t)
+	for _, x := range out {
+		eventually(t, "store to serve", func() bool {
+			_, _, err := x.s.List(rctx, "")
+			return err == nil
+		})
+	}
 	return out
 }
 
@@ -197,6 +206,24 @@ func TestWatchReplay(t *testing.T) {
 			defer wg.Done()
 			for {
 				evs, err := w.Next(wctx)
+				if errors.Is(err, store.ErrReset) {
+					// A member that falls behind installs a snapshot and
+					// resets its watchers: list again, as callers must.
+					kvs, nw, lerr := x.s.ListAndWatch(wctx, "w/")
+					if lerr != nil {
+						if !errors.Is(lerr, context.Canceled) {
+							t.Errorf("watch %d: relist: %v", i, lerr)
+						}
+						return
+					}
+					v.mu.Lock()
+					v.state, v.rev, w = map[string]string{}, nw.Rev(), nw
+					for _, kv := range kvs {
+						v.state[kv.Key] = string(kv.Value)
+					}
+					v.mu.Unlock()
+					continue
+				}
 				if err != nil {
 					if !errors.Is(err, context.Canceled) {
 						t.Errorf("watch %d: %v", i, err)
@@ -236,7 +263,10 @@ func TestWatchReplay(t *testing.T) {
 				default:
 					_, err = x.s.Put(ctx, key, []byte(fmt.Sprint(i, j)))
 				}
-				if err != nil {
+				// Under load a result can be compacted before it is read;
+				// the write may or may not have applied, which the final
+				// comparison does not depend on.
+				if err != nil && !errors.Is(err, store.ErrOutcomeUnknown) {
 					t.Error(err)
 					return
 				}
