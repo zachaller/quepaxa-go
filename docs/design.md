@@ -340,6 +340,73 @@ There are three hedging policies:
   - The command-line tools are the `quepaxa-kv` server, `quepaxactl` and
     `quepaxa-bench`.
 
+## 8.1 The `store` package
+
+`store` is a replicated key-value store for programs that embed a member,
+durable or memory-only. Create a `store.Store`, give `StateMachine()` to
+`embed`, and call `Run` with the started node.
+
+- **Data.** Each key has a value, a version and an optional expiry. Every
+  change bumps a store-wide revision by one, and a key's version is the
+  revision of its last `Put`. The revision is part of the snapshot.
+- **Writes.** `Put` and `Delete` take an optional condition: `IfAbsent`,
+  `IfVersion` or `IfValue`. `Put` can also take a TTL. `Touch` replaces a
+  key's TTL without changing its value or version. A failed condition
+  reports the version it saw.
+- **Reads.** `Get`, `List` and `ListAndWatch` are linearizable: a read
+  barrier, then a local read. With `Stale()` they are local reads; a stale
+  read still waits for this replica's first barrier, so it never shows a
+  state older than when `Run` started.
+- **Outcomes.** A write whose context ends first returns a `*PendingError`.
+  Its `Wait` reports the real outcome later, because the write may still be
+  applied and re-reading the key does not settle that. This uses
+  `node.ProposeAsync`, whose futures outlive their waits.
+  - `ErrNotApplied` is definite: the write never reached the node, or the
+    member has been removed, so its batches are refused everywhere.
+  - `ErrOutcomeUnknown` is kept for the member stopping, or learning the
+    outcome only through a snapshot.
+
+**Time.** Replicas never read a clock while applying. Expiry follows a *log
+time* that moves only through `Advance{Seq, DeltaMs}` entries.
+
+- An `Advance` applies only if `Seq` is still the current time sequence.
+  Each applied `Advance` bumps the sequence, so at most one `Advance` per
+  sequence applies, however many replicas propose one.
+- A proposer measures `Delta` on its own monotonic clock, starting when it
+  applied (or restored) the entry that set the current sequence. That entry
+  was decided after every earlier entry, so the sum of applied deltas
+  between two entries never exceeds the real time between them.
+- A TTL is *armed* at the next applied `Advance`, after that `Advance`'s
+  delta has been added: expiry = log time + TTL. The arming delta may cover
+  time before the write, such as an idle hour, but it can never count
+  against the key. Every later delta was measured from a moment after the
+  write was applied.
+- So a key never expires before its TTL has elapsed on the writer's clock,
+  up to clock-rate skew. There is no upper bound: expiry waits for
+  `Advance`s.
+- The sequence also bumps when the first TTL appears while none is pending
+  or armed. Proposers are idle while nothing can expire, and this gives
+  every replica a fresh, common starting point.
+- Every replica runs a proposer. The replica of rank *r* (its position
+  among the members in ID order, voters first) proposes once the elapsed
+  time reaches `TickInterval × (r+1)`. So time keeps moving while any
+  replica can reach a quorum.
+- Due keys expire in (expiry, key) order, at most `MaxExpirePerTick` per
+  `Advance`.
+
+**Watch.** `Apply` appends every change to a bounded ring of events and
+never blocks. `ListAndWatch` lists keys and opens a watcher atomically. A
+watcher gets `ErrReset`, and must list again, when:
+
+- it falls further behind than the ring holds;
+- the replica installs a snapshot.
+
+PR 4 adds one more reset: a generation change.
+
+**Size.** A new member copies the whole state in one snapshot frame, and
+memory holds about two copies while a snapshot is taken. Keep the store to
+tens of megabytes.
+
 ## 9. Known limitations
 
 - Memory-only mode loses everything if a majority of the voters is lost

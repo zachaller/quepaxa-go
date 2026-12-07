@@ -378,3 +378,36 @@ func TestRemovedFailsPending(t *testing.T) {
 		t.Fatalf("read barrier after removal: got %v, want ErrRemoved", err)
 	}
 }
+
+// TestFutureOutlivesWait: a Wait that times out leaves the proposal in
+// flight; once the replica reconnects it is applied and a later Wait
+// reports it.
+func TestFutureOutlivesWait(t *testing.T) {
+	c := newCluster(t, 3)
+	c.net.Isolate(1, []qpb.ReplicaID{1, 2, 3})
+	f, err := c.nodes[1].ProposeAsync(ctx(t), []byte("late"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := f.Wait(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first wait: %v", err)
+	}
+	c.net.Heal()
+	res, err := f.Wait(ctx(t))
+	if err != nil || res.Entry.Slot == 0 {
+		t.Fatalf("second wait: %+v %v", res, err)
+	}
+	again, err2 := f.Wait(ctx(t))
+	if err2 != nil || again.Entry.Slot != res.Entry.Slot {
+		t.Fatalf("outcome changed: %+v %v", again, err2)
+	}
+	found := false
+	for _, v := range c.waitConverged(1) {
+		found = found || v == "late"
+	}
+	if !found {
+		t.Fatal("proposal not applied")
+	}
+}

@@ -36,6 +36,7 @@ system needs:
 | `transport/tcp`, `transport/memnet` | TCP transport (mutual TLS helper, cluster/sender handshake) and an in-process network. |
 | `node` | Runtime: Ready loop, `StateMachine` interface, propose and read-barrier futures, snapshots. |
 | `kv` | Replicated KV state machine with client sessions (exactly-once). |
+| `store` | Replicated KV for embedded members: versions, compare-and-swap, TTLs on log time, watches, pending handles for timed-out writes. Runs on durable or memory-only members. |
 | `embed` | A member embedded in your program: storage (durable or memory-only), transport, runtime and membership helpers around your `StateMachine`. |
 | `server`, `client` | HTTP/JSON KV and admin API (built on `embed`), Prometheus metrics, failpoints; Go client with endpoint failover. |
 | `cmd/quepaxa-kv`, `cmd/quepaxactl`, `cmd/quepaxa-bench` | Server binary, CLI and load generator. |
@@ -108,6 +109,17 @@ for rn.HasReady() {
 ```
 
 The package documentation states the full durability contract.
+
+For a ready-made state machine, use `store`:
+
+```go
+st := store.New(store.Options{})
+m, err := embed.Start(embed.Config{ /* ... */ StateMachine: st.StateMachine()})
+go st.Run(ctx, m.Node())
+
+r, err := st.Put(ctx, "lock/a", []byte("me"), store.When(store.IfAbsent()), store.WithTTL(10*time.Second))
+kvs, w, err := st.ListAndWatch(ctx, "lock/")
+```
 
 ## Testing
 
