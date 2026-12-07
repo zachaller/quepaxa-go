@@ -220,5 +220,5 @@ until then. That happens when:
   - a rollout restart;
   - a pod deletion;
   - a node drain through the PDB;
-  - the loss of two voters (force-deleted), which must start a new
-    generation.
+  - a force-deleted voter;
+  - two voters crashing at once, which must start a new generation.

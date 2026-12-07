@@ -259,9 +259,16 @@ out a second `H` proposal (see `docs/design.md`, section 3.1).
   - **pod deletion** (a voter, graceful);
   - **node drain** (cordon, then evict through the PDB, which lets one
     pod go at a time);
-  - **majority loss** (two of three voters force-deleted).
+  - **force-deleted voter** (the pod object goes at once);
+  - **majority loss**: two of three voters' processes exit at once with no
+    graceful leave, through the test app's `/crash` endpoint reached
+    over the API server's pod proxy. A force deletion is not enough: the
+    kubelet still sends SIGTERM, and a fast cluster hands the votes over
+    within the short grace.
 
-  Only majority loss may start a new generation. On failure, pod logs,
+  Each scenario's traffic uses its own key prefix, because the store
+  outlives the scenario. Majority loss must start a new generation; no
+  other scenario may. On failure, pod logs,
   events and the record go to the uploaded artifacts.
 
   The kind test cannot run in the development container: nested

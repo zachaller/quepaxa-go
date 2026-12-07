@@ -2,7 +2,8 @@
 
 // Package e2e runs the store in a real Kubernetes cluster (kind) and checks
 // store traffic for linearizability, per epoch, while the Deployment is
-// rolled, its pods deleted, a node drained, and a majority of voters lost.
+// rolled, its pods deleted (gracefully and forcibly), a node drained, and
+// a majority of voters lost.
 //
 // Prerequisites: a cluster from kind.yaml, the image from Dockerfile
 // loaded into it, and the test API reachable at $E2E_URL. See
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -266,12 +268,13 @@ func (e *env) waitSettled(t *testing.T, d time.Duration) membership.Record {
 // traffic runs Porcupine-checked store traffic through the test API until
 // the returned function is called; it returns the history.
 func (e *env) traffic(t *testing.T) func() *framework.History {
+	prefix := strings.ReplaceAll(t.Name(), "/", "_") + "/"
 	h := framework.NewHistoryFor(framework.StoreModel)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		framework.RunDriverTraffic(ctx, func(int) framework.Driver { return newHTTPDriver(e.url) },
+		framework.RunDriverTraffic(ctx, func(int) framework.Driver { return newHTTPDriver(e.url, prefix) },
 			framework.TrafficOptions{Workers: 4, Keys: 6, Rate: 40, OpTimeout: 10 * time.Second, Seed: uint64(time.Now().UnixNano())}, h)
 	}()
 	return func() *framework.History {
@@ -290,7 +293,7 @@ func (e *env) podOf(ctx context.Context, t *testing.T, rec membership.Record, id
 
 // TestKind runs each disruption under traffic, then waits for the cluster
 // to settle and checks the history. Only majority loss may start a new
-// generation.
+// generation, and it must.
 func TestKind(t *testing.T) {
 	e := setup(t)
 	e.waitSettled(t, 5*time.Minute)
@@ -301,6 +304,12 @@ func TestKind(t *testing.T) {
 			stop := e.traffic(t)
 			time.Sleep(5 * time.Second)
 			disrupt(t, before)
+			if wantRestart {
+				eventually(t, "a new generation", 5*time.Minute, func() bool {
+					rec, err := e.record(ctx)
+					return err == nil && rec.Generation > before.Generation
+				})
+			}
 			after := e.waitSettled(t, 8*time.Minute)
 			time.Sleep(5 * time.Second)
 			h := stop()
@@ -356,13 +365,32 @@ func TestKind(t *testing.T) {
 		})
 	})
 
+	scenario("force-delete-voter", false, func(t *testing.T, rec membership.Record) {
+		// The pod object goes at once; the kubelet still stops the
+		// container with a short grace, so the member may or may not hand
+		// over its vote. One voter's loss never restarts the store.
+		p := e.podOf(ctx, t, rec, 0)
+		must(t, e.c.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr(int64(0))}))
+	})
+
 	scenario("majority-loss", true, func(t *testing.T, rec membership.Record) {
-		// Lose two of the three voters at once: force deletion removes the
-		// pod objects at once, and the kubelet kills their containers.
+		// Two of the three voters' processes exit at once, with no
+		// graceful leave, as in a crash or an OOM kill. Their containers
+		// restart in the same pods and register as new members, which
+		// certifies the old ones dead: no quorum is left, so the store
+		// restarts.
+		var wg sync.WaitGroup
 		for i := range 2 {
-			p := e.podOf(ctx, t, rec, i)
-			must(t, e.c.CoreV1().Pods(ns).Delete(ctx, p.Name, metav1.DeleteOptions{GracePeriodSeconds: ptr(int64(0))}))
+			name := rec.Voters[i].PodName
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// The connection drops when the process exits.
+				_, _ = e.c.CoreV1().RESTClient().Post().Namespace(ns).Resource("pods").
+					Name(name + ":8080").SubResource("proxy").Suffix("crash").DoRaw(ctx)
+			}()
 		}
+		wg.Wait()
 	})
 }
 

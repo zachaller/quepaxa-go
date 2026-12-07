@@ -4,6 +4,7 @@
 //
 //	POST /op      a framework.Input as JSON; returns {out, outcome, epoch}
 //	GET  /status  {ready, generation, clusterID, pod}
+//	POST /crash   exits at once, with no graceful leave (a crash or OOM kill)
 package main
 
 import (
@@ -136,6 +137,10 @@ func apiServer(m *kube.Member) apiRunnable {
 		e := m.Epoch()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(Status{Pod: os.Getenv("POD_NAME"), Ready: m.Ready(), Generation: e.Generation, ClusterID: e.ClusterID})
+	})
+	mux.HandleFunc("POST /crash", func(w http.ResponseWriter, r *http.Request) {
+		slog.Warn("crashing on request")
+		os.Exit(3)
 	})
 	return apiRunnable{srv: &http.Server{Addr: ":8080", Handler: mux, ReadHeaderTimeout: 5 * time.Second}}
 }

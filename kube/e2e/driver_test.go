@@ -25,13 +25,16 @@ type opResponse struct {
 // httpDriver runs traffic through the test API's Service. Keep-alives are
 // off, so that successive operations spread over the ready pods.
 type httpDriver struct {
-	url   string
-	c     *http.Client
-	epoch uint64
+	url string
+	// prefix keeps each scenario's keys apart: the store outlives a
+	// scenario, but each history starts from an empty model.
+	prefix string
+	c      *http.Client
+	epoch  uint64
 }
 
-func newHTTPDriver(url string) *httpDriver {
-	return &httpDriver{url: url, c: &http.Client{
+func newHTTPDriver(url, prefix string) *httpDriver {
+	return &httpDriver{url: url, prefix: prefix, c: &http.Client{
 		Timeout:   8 * time.Second,
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}}
@@ -44,7 +47,9 @@ func (d *httpDriver) Close()        { d.c.CloseIdleConnections() }
 func (d *httpDriver) LastEpoch() uint64 { return d.epoch }
 
 func (d *httpDriver) Do(ctx context.Context, in framework.Input) (framework.Output, string) {
-	body, _ := json.Marshal(in)
+	sent := in
+	sent.Key = d.prefix + in.Key
+	body, _ := json.Marshal(sent)
 	for {
 		out, outcome := d.once(ctx, in, body)
 		if outcome != "failed" || ctx.Err() != nil {
