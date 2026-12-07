@@ -139,6 +139,34 @@ out a second `H` proposal (see `docs/design.md`, section 3.1).
   an unlisted peer is answered at its advertised address while a listed one
   is never overridden.
 
+## The store
+
+- **Time model** (`TestTimeModel`). Several replicas of the store's state
+  machine run against one log, under an adversarial schedule:
+  - proposals (client writes, and `Advance`s measured on any replica's
+    clock) are decided arbitrarily late and in any order;
+  - replicas apply at their own pace;
+  - idle gaps of an hour occur, and clocks run up to 1% apart;
+  - replicas restore from each other's snapshots.
+
+  It checks that no key expires before its TTL has elapsed since the write
+  that set it was issued, and that every replica reaches the same state with
+  the same events. `TestTimeModelCanaries` breaks the rules on purpose, and
+  both broken variants must be caught: arming at write time, and accepting
+  `Advance`s for an old sequence.
+- **Unit tests.** Conditions, versions, `Touch`, expiry order and cap, the
+  idle-then-arm case, snapshot round trips, and watch resets.
+- **Fuzzing.** `FuzzDecodeOp` checks the entry codec. `FuzzApply` applies
+  arbitrary entries to two replicas, one restored midway from the other's
+  snapshot, and checks that they agree.
+- **Real members** (`store/store_test.go`), over TCP:
+  - linearizable reads and CAS across members;
+  - TTLs expire everywhere, never early, and `Touch` keeps a key alive;
+  - with concurrent writers, list plus events equals the final state on
+    every member;
+  - a timed-out write's pending handle resolves to its real outcome;
+  - a removed member's writes fail with `ErrNotApplied`.
+
 ## Robustness suite (Porcupine)
 
 `tests/robustness` runs real servers (WAL, TCP, HTTP API) in the test
@@ -176,8 +204,36 @@ Each scenario does the following:
    also checks the previous values reported by writes.
 3. All replicas must converge to byte-identical state machine snapshots.
 
+`TestStoreRobustness` runs embedded members serving the `store` package,
+with static membership. Members are memory-only unless a scenario is marked
+durable. Traffic goes through the same `framework.Driver` interface as the
+HTTP client: `get`, `put`, `delete`, `cas`, `create` (`IfAbsent`) and
+`casv` (`IfVersion`). The history is checked against `framework.StoreModel`,
+which also checks versions:
+
+- a write's version exceeds every earlier one;
+- a read reports the version of the write it sees;
+- after a write with an unknown outcome, the version is unknown until an
+  operation reports it.
+
+A background writer keeps TTL keys expiring outside the checked keys, so
+time entries interleave with the traffic. Every TTL key must expire once
+the faults stop.
+
+Store scenarios:
+
+- `no-faults`
+- `isolate-member`
+- `split-five`
+- `slow-flaky-network`
+- `lose-one-member` (memory-only: a crashed member is gone for good)
+- `durable-crash-restart`
+- `durable-compaction-with-crashes`
+- `compaction-with-partitions`
+
 `TestCanaryStaleReads` shows the checker has teeth. Serializable (local)
 reads under partitions must be reported as non-linearizable.
+`TestStoreCanaryStaleReads` does the same for `store.Stale()` reads.
 
 Environment variables:
 

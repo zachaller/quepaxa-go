@@ -199,30 +199,83 @@ func (n *Node) ProposeConfChange(ctx context.Context, cc qpb.ConfChange) (Result
 }
 
 func (n *Node) submit(ctx context.Context, e qpb.Entry) (Result, error) {
-	p := &pending{entry: e, done: make(chan Result, 1), ctx: ctx}
+	f, err := n.enqueue(ctx, e, ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	return f.Wait(ctx)
+}
+
+// enqueue hands an entry to the node goroutine. pctx is checked when the
+// entry is batched: a proposal whose pctx is done by then is dropped.
+func (n *Node) enqueue(ctx context.Context, e qpb.Entry, pctx context.Context) (*Future, error) {
+	p := &pending{entry: e, done: make(chan Result, 1), ctx: pctx}
 	select {
 	case n.propc <- p:
 	case <-ctx.Done():
-		return Result{}, ctx.Err()
+		return nil, ctx.Err()
 	case <-n.donec:
-		return Result{}, n.stopErr()
+		return nil, n.stopErr()
+	}
+	return &Future{n: n, p: p}, nil
+}
+
+// ProposeAsync submits data and returns at once with a Future for its
+// outcome. Unlike Propose, giving up on a Future (a Wait whose context
+// ends) does not abandon the proposal: it may still be applied, and a
+// later Wait reports it. ctx only bounds handing the entry to the node.
+func (n *Node) ProposeAsync(ctx context.Context, data []byte) (*Future, error) {
+	return n.enqueue(ctx, qpb.Entry{Type: qpb.EntryNormal, Data: data}, context.Background())
+}
+
+// settle records the outcome r; f.mu is held.
+func (f *Future) settle(r Result) (Result, error) {
+	f.done = true
+	switch {
+	case r.err != nil:
+		f.err = r.err
+	case r.Compacted:
+		f.res, f.err = r, ErrResultCompacted
+	case r.Entry.Slot == 0:
+		f.res, f.err = r, f.n.stopErr()
+	default:
+		f.res = r
+	}
+	return f.res, f.err
+}
+
+// Future is the outcome of a proposal made with ProposeAsync.
+type Future struct {
+	n    *Node
+	p    *pending
+	mu   sync.Mutex
+	done bool
+	res  Result
+	err  error
+}
+
+// Wait waits for the proposal's outcome. If ctx ends first it returns
+// ctx.Err() and the outcome is still unknown: Wait may be called again.
+// Once known, every call returns the same outcome.
+func (f *Future) Wait(ctx context.Context) (Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.done {
+		return f.res, f.err
 	}
 	select {
-	case r := <-p.done:
-		if r.err != nil {
-			return Result{}, r.err
-		}
-		if r.Compacted {
-			return r, ErrResultCompacted
-		}
-		if r.Entry.Slot == 0 {
-			return r, n.stopErr()
-		}
-		return r, nil
+	case r := <-f.p.done:
+		return f.settle(r)
 	case <-ctx.Done():
 		return Result{}, ctx.Err()
-	case <-n.donec:
-		return Result{}, n.stopErr()
+	case <-f.n.donec:
+		// The node stopped; a result delivered just before still counts.
+		select {
+		case r := <-f.p.done:
+			return f.settle(r)
+		default:
+		}
+		return Result{}, f.n.stopErr()
 	}
 }
 

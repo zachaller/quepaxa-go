@@ -23,12 +23,12 @@ func ArtifactsDir(t testing.TB) string {
 	return t.TempDir()
 }
 
-// IsLinearizable checks h against KVModel without failing the test.
+// IsLinearizable checks h against its model without failing the test.
 func IsLinearizable(h *History, timeout time.Duration) porcupine.CheckResult {
-	return porcupine.CheckOperationsTimeout(KVModel, h.Operations(), timeout)
+	return porcupine.CheckOperationsTimeout(h.model, h.Operations(), timeout)
 }
 
-// CheckLinearizable checks h against KVModel. On a violation it writes an
+// CheckLinearizable checks h against its model. On a violation it writes an
 // HTML visualization and the raw history to the artifacts directory and
 // fails the test.
 func CheckLinearizable(t testing.TB, h *History, timeout time.Duration) {
@@ -39,7 +39,7 @@ func CheckLinearizable(t testing.TB, h *History, timeout time.Duration) {
 	if st.OK == 0 {
 		t.Fatal("no operation succeeded")
 	}
-	res, info := porcupine.CheckOperationsVerbose(KVModel, ops, timeout)
+	res, info := porcupine.CheckOperationsVerbose(h.model, ops, timeout)
 	switch res {
 	case porcupine.Ok:
 		return
@@ -49,7 +49,7 @@ func CheckLinearizable(t testing.TB, h *History, timeout time.Duration) {
 	}
 	dir := ArtifactsDir(t)
 	viz := filepath.Join(dir, "linearizability.html")
-	if err := porcupine.VisualizePath(KVModel, info, viz); err != nil {
+	if err := porcupine.VisualizePath(h.model, info, viz); err != nil {
 		t.Logf("visualization: %v", err)
 	}
 	if b, err := json.Marshal(ops); err == nil {

@@ -13,6 +13,7 @@ type Input struct {
 	Value         string
 	Expected      string
 	ExpectPresent bool
+	ExpectVersion uint64 // store traffic: casv
 }
 
 // Output is an operation's observed result.
@@ -23,6 +24,8 @@ type Output struct {
 	Found     bool
 	Value     string
 	Succeeded bool
+	// Version: store traffic only (see StoreModel).
+	Version uint64
 }
 
 type kvState struct {
