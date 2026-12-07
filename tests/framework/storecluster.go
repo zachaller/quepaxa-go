@@ -260,7 +260,12 @@ func (c *StoreCluster) Close() {
 // StoreDriver runs operations against the stores of a StoreCluster. Each
 // operation goes to one running member, rotating after a failure.
 type StoreDriver struct {
-	C *StoreCluster
+	// Stores returns the stores to use (StoreCluster.Stores).
+	Stores func() []*store.Store
+	// EpochOf, if set, returns the epoch a store serves (0: none yet).
+	// An operation is tagged with its epoch; one that straddles a change
+	// is reported failed (a read) or unknown (a write).
+	EpochOf func(*store.Store) uint64
 	// Stale reads local state without a read barrier. Not linearizable:
 	// used by a canary the checker must fail.
 	Stale bool
@@ -268,7 +273,11 @@ type StoreDriver struct {
 	Start int
 	next  int
 	init  bool
+	epoch uint64
 }
+
+// LastEpoch is the epoch of the driver's last operation.
+func (d *StoreDriver) LastEpoch() uint64 { return d.epoch }
 
 // Ops implements Driver.
 func (d *StoreDriver) Ops() []string {
@@ -284,12 +293,34 @@ func (d *StoreDriver) Do(ctx context.Context, in Input) (Output, string) {
 		d.next, d.init = d.Start, true
 	}
 	for {
-		stores := d.C.Stores()
+		stores := d.Stores()
 		if len(stores) == 0 {
-			return d.fail(in)
+			if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
+				return d.fail(in)
+			}
+			continue
 		}
 		s := stores[d.next%len(stores)]
-		out, outcome := d.do(ctx, s, in)
+		var out Output
+		var outcome string
+		if d.EpochOf == nil {
+			out, outcome = d.do(ctx, s, in)
+		} else {
+			e := d.EpochOf(s)
+			if e == 0 {
+				outcome = "failed"
+			} else {
+				out, outcome = d.do(ctx, s, in)
+				if after := d.EpochOf(s); after != e && outcome != "failed" {
+					if in.Op == "get" {
+						outcome = "failed"
+					} else {
+						out, outcome = Output{Unknown: true}, "unknown"
+					}
+				}
+				d.epoch = e
+			}
+		}
 		if outcome == "ok" || outcome == "unknown" || ctx.Err() != nil {
 			return out, outcome
 		}

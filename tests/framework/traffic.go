@@ -136,6 +136,7 @@ func RunDriverTraffic(ctx context.Context, newDriver func(worker int) Driver, op
 			}
 			lastVal := map[string]string{}
 			lastVer := map[string]uint64{}
+			var epoch uint64
 			for n := 0; ctx.Err() == nil; n++ {
 				key := fmt.Sprintf("k%d", rng.IntN(opts.Keys))
 				in := Input{Key: key}
@@ -166,6 +167,17 @@ func RunDriverTraffic(ctx context.Context, newDriver func(worker int) Driver, op
 				call := h.now()
 				out, outcome := d.Do(octx, in)
 				cancel()
+				if ed, ok := d.(interface{ LastEpoch() uint64 }); ok {
+					if e := ed.LastEpoch(); e != in.Epoch {
+						in.Epoch = e
+						if e != epoch {
+							// A new epoch starts empty: forget what was seen.
+							clear(lastVal)
+							clear(lastVer)
+							epoch = e
+						}
+					}
+				}
 				ret := h.now()
 				if outcome == "unknown" {
 					ret = math.MaxInt64

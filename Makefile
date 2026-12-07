@@ -7,7 +7,7 @@ FUZZTIME  ?= 15s
 SIMFLAGS  ?=
 
 .PHONY: all build vet lint test test-short race goldens rewrite sim sim-long canary fuzz-smoke \
-        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci
+        robustness robustness-long e2e tla tla-trace bench bench-micro cover clean ci membership-model
 
 all: build vet test
 
@@ -42,6 +42,11 @@ sim-long:
 ## Every canary bug must be caught by the simulator.
 canary:
 	$(GO) test ./internal/sim/ -count=1 -run 'TestCanaries' -v
+
+## Exhaustive small-scope check of the membership planner and restart
+## rule, random walks, convergence, and the planner canaries.
+membership-model:
+	$(GO) test ./membership/ -count=1 -run 'TestPlan' -v
 
 ## Short native fuzzing of every fuzz target.
 fuzz-smoke:
@@ -85,7 +90,7 @@ cover:
 	$(GO) test -count=1 -coverprofile=coverage.out ./ ./qpb/ ./wal/ ./vfs/ ./node/ ./kv/
 	$(GO) tool cover -func=coverage.out | tail -1
 
-ci: build vet lint test canary sim fuzz-smoke
+ci: build vet lint test canary membership-model sim fuzz-smoke
 
 clean:
 	rm -rf coverage.out bench.txt

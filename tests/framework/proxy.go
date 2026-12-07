@@ -29,6 +29,18 @@ type Network struct {
 	// connection (the transport reconnects).
 	cutRate float64
 	proxies map[qpb.ReplicaID]*Proxy
+	// resolve maps a handshake's sender to the ID rules use (see
+	// SetResolver).
+	resolve func(qpb.ReplicaID) qpb.ReplicaID
+}
+
+// SetResolver makes rules apply to f(sender) instead of the sender's
+// member ID: the ephemeral harness keys rules by pod, whose member IDs
+// change with every process start.
+func (n *Network) SetResolver(f func(qpb.ReplicaID) qpb.ReplicaID) {
+	n.mu.Lock()
+	n.resolve = f
+	n.mu.Unlock()
 }
 
 // NewNetwork returns an empty network.
@@ -97,6 +109,12 @@ func (n *Network) Heal() {
 }
 
 func (n *Network) isBlocked(from, to qpb.ReplicaID) bool {
+	n.mu.Lock()
+	resolve := n.resolve
+	n.mu.Unlock()
+	if resolve != nil {
+		from = resolve(from)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.blocked[[2]qpb.ReplicaID{from, to}] || n.blocked[[2]qpb.ReplicaID{from, qpb.None}] || n.blocked[[2]qpb.ReplicaID{qpb.None, to}]

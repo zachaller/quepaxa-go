@@ -37,6 +37,7 @@ system needs:
 | `node` | Runtime: Ready loop, `StateMachine` interface, propose and read-barrier futures, snapshots. |
 | `kv` | Replicated KV state machine with client sessions (exactly-once). |
 | `store` | Replicated KV for embedded members: versions, compare-and-swap, TTLs on log time, watches, pending handles for timed-out writes. Runs on durable or memory-only members. |
+| `membership` | Memory-only members as short-lived processes (Deployment pods): a compare-and-swap cluster record, a pure planner, automatic restart under a new generation, readiness latch, graceful leave. Platform-neutral. |
 | `embed` | A member embedded in your program: storage (durable or memory-only), transport, runtime and membership helpers around your `StateMachine`. |
 | `server`, `client` | HTTP/JSON KV and admin API (built on `embed`), Prometheus metrics, failpoints; Go client with endpoint failover. |
 | `cmd/quepaxa-kv`, `cmd/quepaxactl`, `cmd/quepaxa-bench` | Server binary, CLI and load generator. |
@@ -128,6 +129,7 @@ kvs, w, err := st.ListAndWatch(ctx, "lock/")
 ```sh
 make test         # unit tests, datadriven goldens, short simulation and robustness, -race
 make canary       # every reintroduced fatal bug must be caught by the simulator
+make membership-model  # exhaustive search of the membership planner, with canaries
 make sim SEEDS=1000
 make robustness   # Porcupine linearizability, in-process cluster under faults
 make e2e          # multi-process chaos: SIGKILL, SIGSTOP, partitions, failpoints

@@ -252,6 +252,109 @@ Deployment. A crash then destroys a replica for good. The rules:
   seen applied, and re-proposes only that change, so two different changes
   can never both apply.
 
+### 5.2 Running as a Deployment: the `membership` package
+
+`membership.Runner` runs memory-only members as short-lived processes, such
+as the pods of a Kubernetes Deployment, with no operator steps. It is
+platform-neutral: a `Platform` provides a record store with
+compare-and-swap and uncached pod reads. The `kube` module implements it
+with client-go.
+
+**The cluster record.**
+
+```
+Record{Generation, ClusterID, NextID, Target, Formed,
+       Voters []Reg, Uncertain *{Reg, Phase: promoting|removing},
+       Learners, Joiners []Reg (ascending ID), Leaving []ID}
+Reg{ID, UUID, PodName, PodUID, Addr}
+```
+
+- **Registration.** A process registers with one compare-and-swap: it
+  takes `NextID` and appends itself to `Joiners`. Only the first joiner is
+  added, because with `MaxID` a later ID added first would lock an earlier
+  one out.
+- **Intent discipline.**
+  - Every Promote, and every Remove (of a voter *or a learner*), is
+    proposed only while `Uncertain` names it.
+  - `Uncertain` is cleared only once a member sees the change applied and
+    effective.
+  - A promotion may only turn into the removal of the same member.
+  - So the real voter set is always `Voters` or `Voters ∪ {Uncertain}`.
+    The model checker found why learner removals need an intent: a
+    reconciler acting on a stale record could otherwise remove a learner
+    that has since been promoted.
+  - AddLearner needs no intent: IDs are never reused, so a late duplicate
+    is rejected.
+- **Formed.** Writes are refused (`ErrNotFormed`) until the voters first
+  reach the target. Otherwise one loss in the bootstrap window would
+  discard acknowledged writes.
+- **The record is authoritative.** A member halts and registers again
+  (after it has fully stopped) if any of these holds:
+  - the record is missing;
+  - the record shows another epoch;
+  - the record no longer lists the member;
+  - the member learns it was removed.
+
+**The planner** (`membership.Plan`) is a pure function of the record, a
+member's view and the facts (death certificates, ready learners). It
+returns one action: update the record, propose one change, or wait.
+
+1. **Catch up.** Bring the record up to date with changes seen applied
+   and effective. A view that is behind the record waits.
+2. **One change at a time.** Wait until the last change is effective.
+3. **Uncertain change.** Re-propose it. A promotion of a dead member
+   becomes its removal.
+4. **Dead voter.** Remove it first, then add a replacement.
+5. **Dead or orphan learners.** Remove them; drop dead joiners.
+6. **Graceful leaver.**
+   - Replace it first: promote a ready learner, then remove the leaver.
+   - With no learner coming, shrink, as long as one voter that is not
+     leaving remains.
+7. **Voter count.**
+   - Remove extra voters.
+   - Promote ready learners up to the target.
+   - Add the first joiner as a learner.
+
+The member that acts is the leader, or any voter if no leader is known.
+Several members acting at once is safe, because record updates are
+compare-and-swap and proposals follow intents.
+
+**Automatic restart.**
+
+- **Death certificate.** A registration has one when an uncached pod read,
+  made after the record read, shows any of these:
+  - the pod is gone, or has another UID;
+  - the pod is in a terminal phase;
+  - the record holds a higher-ID registration for the same pod (its
+    container restarted).
+- **Rule.** A process may write a new generation (a new cluster ID, itself
+  as the sole voter) only if both candidate voter sets (`Voters` and
+  `Voters ∪ {Uncertain}`) have fewer certificate-free members than a
+  quorum.
+- **Assumption.** Pods are not force-deleted while their node is
+  partitioned, the assumption StatefulSets also make.
+- **Limit.** A hard-dead node gives no certificate until its pod objects
+  are removed, so a restart waits for that.
+- **Fencing.** The epoch (generation and cluster ID) is exposed. A new
+  member's snapshot install resets every store watcher.
+
+**Readiness latch.** A pod turns ready once its member is caught up (a
+read barrier succeeds) and the cluster is settled:
+
+- the record is formed with the target number of voters;
+- nothing is uncertain and nobody is leaving;
+- the view is settled and effective.
+
+The latch stays set while the member runs. With `maxSurge: 1,
+maxUnavailable: 0` and a PodDisruptionBudget of 1, rollouts and drains
+then replace one pod at a time.
+
+**Graceful leave.** On shutdown the process adds itself to `Leaving` and
+keeps reconciling, because it may be the member that acts. It exits once
+the record no longer lists it and its decommission gate holds, or when
+`LeaveTimeout` passes; keep `LeaveTimeout` below the grace period. A
+leaver whose grace runs out is simply a dead voter.
+
 ## 6. Catch-up, compaction and snapshots
 
 - **Learning decisions.**
@@ -410,7 +513,8 @@ tens of megabytes.
 ## 9. Known limitations
 
 - Memory-only mode loses everything if a majority of the voters is lost
-  within one repair window; see section 5.1.
+  within one repair window; see section 5.1. With `membership`, the store
+  then restarts empty under a new generation (section 5.2).
 
 - Values travel by value. Replies elide values equal to the request's, but
   there is no value-by-reference scheme for large batches.
