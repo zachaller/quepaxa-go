@@ -10,6 +10,7 @@ import (
 	"strconv"
 
 	quepaxa "github.com/zachaller/quepaxa-go"
+	"github.com/zachaller/quepaxa-go/embed"
 	"github.com/zachaller/quepaxa-go/internal/failpoint"
 	"github.com/zachaller/quepaxa-go/kv"
 	"github.com/zachaller/quepaxa-go/node"
@@ -72,6 +73,13 @@ func (s *Server) nodeErr(w http.ResponseWriter, err error) {
 		// Applied, result unknown here: a retry within the client session
 		// returns the cached result.
 		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, err)
+	case errors.Is(err, node.ErrOutcomeUnknown):
+		// Removed; the write may or may not have been applied. Retrying
+		// within the client session at another member settles it.
+		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, err)
+	case errors.Is(err, node.ErrRemoved):
+		// Removed; the write was not applied. Retry at another member.
+		writeErr(w, http.StatusServiceUnavailable, CodeUnavailable, err)
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		writeErr(w, http.StatusGatewayTimeout, CodeTimeout, err)
 	case errors.Is(err, node.ErrStopped), errors.Is(err, quepaxa.ErrNoConfig):
@@ -224,7 +232,7 @@ func (s *Server) status(ctx context.Context) (StatusJSON, error) {
 		ID: uint64(st.ID), UUID: s.UUID(), ClusterID: s.cfg.ClusterID, Incarnation: st.Incarnation,
 		Commit: st.Commit, DurableCommit: st.DurableCommit, Applied: st.Applied, Floor: st.Floor, Fence: st.Fence,
 		Leader: uint64(st.Leader), PendingWork: st.PendingWork, Proposers: st.Proposers, RecorderSlots: st.RecorderSlots,
-		WALBytes: s.store.Stats().WALBytes, Members: membersJSON(st.Config),
+		WALBytes: s.m.WAL().Stats().WALBytes, Members: membersJSON(st.Config),
 	}
 	for _, id := range st.Config.HedgeOrder {
 		out.HedgeOrder = append(out.HedgeOrder, uint64(id))
@@ -285,49 +293,36 @@ func (s *Server) handleMemberChange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, err)
 		return
 	}
-	cc := qpb.ConfChange{ID: qpb.ReplicaID(req.ID), UUID: req.UUID, Context: []byte(req.PeerAddr)}
+	ctx, cancel := s.ctx(r)
+	defer cancel()
+	id := qpb.ReplicaID(req.ID)
+	var ch embed.Change
+	var err error
 	switch req.Op {
 	case "add-learner":
-		cc.Type = qpb.ConfAddLearner
 		if req.PeerAddr == "" {
 			writeErr(w, http.StatusBadRequest, CodeBadRequest, errors.New("peer_addr is required"))
 			return
 		}
+		ch, err = s.m.AddLearner(ctx, id, req.UUID, req.PeerAddr)
 	case "promote":
-		cc.Type = qpb.ConfPromote
+		ch, err = s.m.Promote(ctx, id, req.Force)
 	case "remove":
-		cc.Type = qpb.ConfRemove
+		ch, err = s.m.Remove(ctx, id)
 	default:
 		writeErr(w, http.StatusBadRequest, CodeBadRequest, fmt.Errorf("unknown op %q", req.Op))
 		return
 	}
-	ctx, cancel := s.ctx(r)
-	defer cancel()
-	if cc.Type == qpb.ConfPromote && !req.Force {
-		var rerr error
-		if err := s.node.Do(ctx, func(rn *quepaxa.RawNode) { rerr = rn.LearnerReady(cc.ID, s.cfg.PromoteMaxLag) }); err != nil {
-			s.nodeErr(w, err)
-			return
-		}
-		switch {
-		case errors.Is(rerr, quepaxa.ErrLearnerNotReady):
-			writeErr(w, http.StatusConflict, CodeLearnerBehind, rerr)
-			return
-		case rerr != nil:
-			writeErr(w, http.StatusConflict, CodeRejected, rerr)
-			return
-		}
-	}
-	res, err := s.node.ProposeConfChange(ctx, cc)
-	if err != nil {
-		if res.Entry.ConfErr != nil {
-			writeErr(w, http.StatusConflict, CodeRejected, err)
-			return
-		}
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, MemberChangeResponse{Slot: ch.Slot, Effective: ch.Effective})
+	case errors.Is(err, embed.ErrLearnerNotReady):
+		writeErr(w, http.StatusConflict, CodeLearnerBehind, err)
+	case errors.Is(err, embed.ErrRejected):
+		writeErr(w, http.StatusConflict, CodeRejected, err)
+	default:
 		s.nodeErr(w, err)
-		return
 	}
-	writeJSON(w, http.StatusOK, MemberChangeResponse{Slot: res.Entry.Slot, Effective: res.Entry.Effective})
 }
 
 // SafeResponse is the body of GET /v1/members/{id}/safe-to-decommission.
@@ -343,14 +338,13 @@ func (s *Server) handleSafe(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	var safe bool
-	var serr error
-	if err := s.node.Do(ctx, func(rn *quepaxa.RawNode) { safe, serr = rn.SafeToDecommission(id) }); err != nil {
-		s.nodeErr(w, err)
+	safe, err := s.m.SafeToDecommission(ctx, id)
+	switch {
+	case errors.Is(err, embed.ErrRejected):
+		writeErr(w, http.StatusConflict, CodeRejected, err)
 		return
-	}
-	if serr != nil {
-		writeErr(w, http.StatusConflict, CodeRejected, serr)
+	case err != nil:
+		s.nodeErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, SafeResponse{Safe: safe})

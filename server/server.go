@@ -18,16 +18,14 @@ import (
 	"net/http/pprof"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	quepaxa "github.com/zachaller/quepaxa-go"
+	"github.com/zachaller/quepaxa-go/embed"
 	"github.com/zachaller/quepaxa-go/kv"
 	"github.com/zachaller/quepaxa-go/node"
 	"github.com/zachaller/quepaxa-go/qpb"
-	"github.com/zachaller/quepaxa-go/transport/tcp"
 	"github.com/zachaller/quepaxa-go/vfs"
-	"github.com/zachaller/quepaxa-go/walstore"
 )
 
 // Config configures a Server.
@@ -82,17 +80,14 @@ type Config struct {
 type Server struct {
 	cfg     Config
 	log     *slog.Logger
-	store   *walstore.Store
-	tr      *tcp.Transport
+	m       *embed.Member
 	node    *node.Node
-	stepTo  atomic.Pointer[node.Node] // set once the node runs
 	kv      *kv.Store
 	http    *http.Server
 	cln     net.Listener
 	metrics *metrics
 
 	mu     sync.Mutex
-	peers  map[qpb.ReplicaID]string
 	closed bool
 	wg     sync.WaitGroup
 }
@@ -103,99 +98,43 @@ func Start(cfg Config) (*Server, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	if cfg.Alpha == 0 {
-		cfg.Alpha = 64
-	}
-	if cfg.EpochLength == 0 {
-		cfg.EpochLength = 1024
-	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 10 * time.Second
 	}
 	if cfg.PromoteMaxLag == 0 {
 		cfg.PromoteMaxLag = 1024
 	}
-	if cfg.PeerAdvertise == "" {
-		cfg.PeerAdvertise = cfg.PeerListen
+	if cfg.DataDir == "" {
+		return nil, errors.New("server: a data directory is required")
 	}
-	sopts := walstore.Options{FS: cfg.FS, Dir: cfg.DataDir, Logger: cfg.Logger}
-	store, err := walstore.Open(sopts)
-	if errors.Is(err, walstore.ErrNotInitialized) {
-		if cfg.ID == qpb.None {
-			return nil, errors.New("server: --id is required to initialise a data directory")
-		}
-		if _, err = walstore.Init(sopts, cfg.ID, cfg.ClusterID); err != nil {
-			return nil, err
-		}
-		store, err = walstore.Open(sopts)
-	}
-	if err != nil {
-		return nil, err
-	}
-	ident := store.Identity()
-	if cfg.ID != qpb.None && cfg.ID != ident.ID {
-		_ = store.Close()
-		return nil, fmt.Errorf("server: data directory belongs to replica %d, not %d", ident.ID, cfg.ID)
-	}
-	if cfg.ClusterID != 0 && cfg.ClusterID != ident.ClusterID {
-		_ = store.Close()
-		return nil, fmt.Errorf("server: data directory belongs to cluster %d, not %d", ident.ClusterID, cfg.ClusterID)
-	}
-	cfg.ID, cfg.ClusterID = ident.ID, ident.ClusterID
-	log := cfg.Logger.With("replica", uint64(cfg.ID))
-	if !store.Bootstrapped() && len(cfg.InitialCluster) > 0 {
-		if _, ok := cfg.InitialCluster[cfg.ID]; !ok {
-			_ = store.Close()
-			return nil, fmt.Errorf("server: replica %d is not in the initial cluster", cfg.ID)
-		}
-		var ids []qpb.ReplicaID
-		for id := range cfg.InitialCluster {
-			ids = append(ids, id)
-		}
-		sortIDs(ids)
-		c := quepaxa.NewBootstrapConfig(qpb.ClusterParams{ClusterID: cfg.ClusterID, Alpha: cfg.Alpha, Policy: cfg.Policy, EpochLength: cfg.EpochLength}, ids...)
-		for i := range c.Members {
-			c.Members[i].Context = []byte(cfg.InitialCluster[c.Members[i].ID])
-		}
-		if err := store.Bootstrap(c); err != nil {
-			_ = store.Close()
-			return nil, err
-		}
-		log.Info("bootstrapped new cluster", "members", len(ids))
-	}
-
-	s := &Server{cfg: cfg, log: log, store: store, kv: kv.New(cfg.MaxSessions), peers: map[qpb.ReplicaID]string{}}
-	s.tr, err = tcp.New(tcp.Config{ID: cfg.ID, ClusterID: cfg.ClusterID, Listen: cfg.PeerListen, Listener: cfg.PeerListener, TLS: cfg.PeerTLS, Handler: s.recv, Logger: log})
-	if err != nil {
-		_ = store.Close()
-		return nil, err
-	}
-	for id, a := range cfg.Join {
-		s.peers[id] = a
-	}
-	s.tr.SetPeers(s.peers)
-
-	core := cfg.Core
-	core.ID, core.UUID = cfg.ID, ident.UUID
-	if core.Logger == nil {
-		core.Logger = log
-	}
-	s.node, err = node.Start(node.Config{
-		Core:          core,
-		Storage:       store,
-		Transport:     s.tr,
-		StateMachine:  s.kv,
-		TickInterval:  cfg.TickInterval,
-		SnapshotEvery: cfg.SnapshotEvery,
-		OnConfig:      s.onConfig,
-		Logger:        log,
+	s := &Server{cfg: cfg, kv: kv.New(cfg.MaxSessions)}
+	m, err := embed.Start(embed.Config{
+		ID:             cfg.ID,
+		ClusterID:      cfg.ClusterID,
+		DataDir:        cfg.DataDir,
+		FS:             cfg.FS,
+		PeerListen:     cfg.PeerListen,
+		PeerAdvertise:  cfg.PeerAdvertise,
+		PeerListener:   cfg.PeerListener,
+		PeerTLS:        cfg.PeerTLS,
+		InitialCluster: cfg.InitialCluster,
+		Join:           cfg.Join,
+		Alpha:          cfg.Alpha,
+		Policy:         cfg.Policy,
+		EpochLength:    cfg.EpochLength,
+		StateMachine:   s.kv,
+		Core:           cfg.Core,
+		TickInterval:   cfg.TickInterval,
+		SnapshotEvery:  cfg.SnapshotEvery,
+		PromoteMaxLag:  cfg.PromoteMaxLag,
+		Logger:         cfg.Logger,
 	})
 	if err != nil {
-		_ = s.tr.Close()
-		_ = store.Close()
-		return nil, err
+		return nil, fmt.Errorf("server: %w", err)
 	}
-	s.stepTo.Store(s.node)
+	s.m, s.node = m, m.Node()
+	s.cfg.ID, s.cfg.ClusterID = m.ID(), m.ClusterID()
+	s.log = cfg.Logger.With("replica", uint64(m.ID()))
 	s.metrics = newMetrics(s)
 
 	s.cln = cfg.ClientListener
@@ -213,43 +152,27 @@ func Start(cfg Config) (*Server, error) {
 	go func() {
 		defer s.wg.Done()
 		if err := s.http.Serve(s.cln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("http server", "err", err)
+			s.log.Error("http server", "err", err)
 		}
 	}()
-	log.Info("started", "peer", s.tr.Addr().String(), "client", s.cln.Addr().String(), "uuid", ident.UUID)
+	s.log.Info("started", "peer", m.PeerAddr().String(), "client", s.cln.Addr().String(), "uuid", m.UUID())
 	return s, nil
-}
-
-func (s *Server) recv(m qpb.Message) {
-	if n := s.stepTo.Load(); n != nil {
-		n.Step(m)
-	}
-}
-
-// onConfig runs on the node goroutine whenever the newest configuration
-// changes: it refreshes the transport's address book from member contexts.
-func (s *Server) onConfig(c qpb.Config) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, m := range c.Members {
-		if len(m.Context) > 0 {
-			s.peers[m.ID] = string(m.Context)
-		}
-	}
-	s.tr.SetPeers(s.peers)
 }
 
 // ID returns the replica ID.
 func (s *Server) ID() qpb.ReplicaID { return s.cfg.ID }
 
 // UUID returns the storage UUID.
-func (s *Server) UUID() uint64 { return s.store.Identity().UUID }
+func (s *Server) UUID() uint64 { return s.m.UUID() }
 
 // ClientAddr returns the HTTP API address.
 func (s *Server) ClientAddr() net.Addr { return s.cln.Addr() }
 
 // PeerAddr returns the peer transport address.
-func (s *Server) PeerAddr() net.Addr { return s.tr.Addr() }
+func (s *Server) PeerAddr() net.Addr { return s.m.PeerAddr() }
+
+// Member returns the embedded member.
+func (s *Server) Member() *embed.Member { return s.m }
 
 // Node returns the replica's node.
 func (s *Server) Node() *node.Node { return s.node }
@@ -273,23 +196,19 @@ func (s *Server) Stop() {
 	}
 	s.closed = true
 	s.mu.Unlock()
-	// Stop the node first: requests waiting on it then fail at once and the
-	// HTTP server drains quickly.
-	if s.node != nil {
-		s.node.Stop()
+	// Stop the member first: requests waiting on it then fail at once and
+	// the HTTP server drains quickly.
+	if s.m != nil {
+		s.m.Stop()
 	}
 	if s.http != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = s.http.Shutdown(ctx)
 		cancel()
 	}
-	if s.tr != nil {
-		_ = s.tr.Close()
-	}
 	if s.metrics != nil {
 		s.metrics.stop()
 	}
-	_ = s.store.Close()
 	s.wg.Wait()
 }
 
@@ -311,14 +230,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	return s.metrics.instrument(mux)
-}
-
-func sortIDs(ids []qpb.ReplicaID) {
-	for i := 1; i < len(ids); i++ {
-		for j := i; j > 0 && ids[j] < ids[j-1]; j-- {
-			ids[j], ids[j-1] = ids[j-1], ids[j]
-		}
-	}
 }
 
 func parseID(s string) (qpb.ReplicaID, error) {

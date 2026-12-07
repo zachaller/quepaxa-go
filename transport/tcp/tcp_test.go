@@ -116,3 +116,37 @@ func TestRefusesSpoofedSender(t *testing.T) {
 		}
 	}
 }
+
+// TestLearnedAddress: a peer the address book does not list (a removed
+// member, say) is answered at the address it advertised in its handshake.
+func TestLearnedAddress(t *testing.T) {
+	var s1, s2 sink
+	a := newT(t, 1, 9, &s1)
+	b := newT(t, 2, 9, &s2)
+	a.SetPeers(map[qpb.ReplicaID]string{2: b.Addr().String()}) // b does not know a
+	b.Send([]qpb.Message{{Type: qpb.MsgHeartbeat, From: 2, To: 1}})
+	time.Sleep(50 * time.Millisecond)
+	if s1.len() != 0 {
+		t.Fatal("b reached a without knowing its address")
+	}
+	a.Send([]qpb.Message{{Type: qpb.MsgHeartbeat, From: 1, To: 2}})
+	waitFor(t, func() bool { return s2.len() == 1 })
+	waitFor(t, func() bool {
+		b.Send([]qpb.Message{{Type: qpb.MsgHeartbeat, From: 2, To: 1}})
+		time.Sleep(5 * time.Millisecond)
+		return s1.len() > 0
+	})
+	// A listed address is never replaced by a learned one.
+	var s3 sink
+	imp := newT(t, 3, 9, &s3)
+	b.SetPeers(map[qpb.ReplicaID]string{3: "127.0.0.1:1"})
+	imp.SetPeers(map[qpb.ReplicaID]string{2: b.Addr().String()})
+	imp.Send([]qpb.Message{{Type: qpb.MsgHeartbeat, From: 3, To: 2}})
+	waitFor(t, func() bool { return s2.len() == 2 })
+	b.mu.Lock()
+	_, learned := b.learned[3]
+	b.mu.Unlock()
+	if learned {
+		t.Fatal("learned an address for a listed peer")
+	}
+}
