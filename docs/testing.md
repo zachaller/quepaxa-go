@@ -125,6 +125,20 @@ simulator rarely produces; TLA+ refutes it instead (see below).
 `NoSameIDFastPath` is not a fatal bug on its own: the fence already rules
 out a second `H` proposal (see `docs/design.md`, section 3.1).
 
+## Embedded members and the transport
+
+- `embed` tests run memory-only members over real TCP, with a test network
+  that cuts a member off by reading the handshake's sender:
+  - a new member that knows one seed address learns every peer from its
+    snapshot, so the cluster keeps working after the seed is removed;
+  - a member removed while partitioned, whose address the others have
+    since dropped, still learns after healing that it may stop;
+  - a durable member keeps its identity and data across restarts.
+- `transport/tcp` tests check that with `tcp.MutualTLS` a peer holding a
+  certificate from another CA, or using no TLS, delivers nothing, and that
+  an unlisted peer is answered at its advertised address while a listed one
+  is never overridden.
+
 ## Robustness suite (Porcupine)
 
 `tests/robustness` runs real servers (WAL, TCP, HTTP API) in the test

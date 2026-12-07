@@ -207,6 +207,9 @@ func (p *Proxy) accept() {
 	}
 }
 
+// helloSize is the fixed prefix of the transport handshake that names the
+// sender (magic, cluster, sender, recipient); the rest of the handshake is
+// forwarded with the stream.
 const helloSize = 28
 
 func (p *Proxy) serve(in net.Conn) {

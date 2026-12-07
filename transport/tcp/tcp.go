@@ -3,8 +3,11 @@
 // Each replica listens on one address and keeps one outbound connection per
 // peer, written by a dedicated goroutine from a bounded queue (messages are
 // dropped when the queue is full; the protocol retransmits). A connection
-// starts with a handshake naming the cluster, the sender and the intended
-// recipient, so that misdirected or cross-cluster traffic is refused.
+// starts with a handshake naming the cluster, the sender, the intended
+// recipient and the sender's advertised address, so that misdirected or
+// cross-cluster traffic is refused. A peer that connects with an ID the
+// address book does not list (for example a member removed while it was
+// partitioned) is answered at the address it advertised.
 // Frames are a 4-byte big-endian length followed by an encoded qpb.Message.
 // Use TLS (Config.TLS) in production: the protocol's randomised liveness
 // assumes the network adversary cannot read message contents.
@@ -26,8 +29,12 @@ import (
 )
 
 const (
-	magic        = 0x51505831 // "QPX1"
+	magic        = 0x51505832 // "QPX2"
 	maxFrameSize = 256 << 20
+	maxAddrLen   = 1024
+	// learnedTTL: how long an address learned from a handshake is kept
+	// after the last connection from that peer.
+	learnedTTL = time.Minute
 )
 
 // Config configures a Transport.
@@ -38,6 +45,9 @@ type Config struct {
 	Listen string
 	// Listener, if set, is used instead of listening on Listen.
 	Listener net.Listener
+	// Advertise is the address announced in the handshake (default: the
+	// listening address).
+	Advertise string
 	// TLS, if set, is used for both accepted and dialled connections.
 	TLS *tls.Config
 	// Handler receives every inbound message. It must not block.
@@ -54,10 +64,13 @@ type Transport struct {
 	ln    net.Listener
 	mu    sync.Mutex
 	addrs map[qpb.ReplicaID]string
-	peers map[qpb.ReplicaID]*peer
-	conns map[net.Conn]struct{}
-	done  chan struct{}
-	wg    sync.WaitGroup
+	// learned: addresses from handshakes of peers the address book does
+	// not list, with when they were last seen.
+	learned map[qpb.ReplicaID]learnedAddr
+	peers   map[qpb.ReplicaID]*peer
+	conns   map[net.Conn]struct{}
+	done    chan struct{}
+	wg      sync.WaitGroup
 }
 
 // New starts listening.
@@ -88,7 +101,10 @@ func New(cfg Config) (*Transport, error) {
 	if cfg.TLS != nil {
 		ln = tls.NewListener(ln, cfg.TLS)
 	}
-	t := &Transport{cfg: cfg, ln: ln, addrs: map[qpb.ReplicaID]string{}, peers: map[qpb.ReplicaID]*peer{}, conns: map[net.Conn]struct{}{}, done: make(chan struct{})}
+	if cfg.Advertise == "" {
+		cfg.Advertise = ln.Addr().String()
+	}
+	t := &Transport{cfg: cfg, ln: ln, addrs: map[qpb.ReplicaID]string{}, learned: map[qpb.ReplicaID]learnedAddr{}, peers: map[qpb.ReplicaID]*peer{}, conns: map[net.Conn]struct{}{}, done: make(chan struct{})}
 	t.wg.Add(1)
 	go t.accept()
 	return t, nil
@@ -102,7 +118,13 @@ func (t *Transport) SetPeers(addrs map[qpb.ReplicaID]string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for id, p := range t.peers {
-		if a, ok := addrs[id]; !ok || a != p.addr {
+		a, ok := addrs[id]
+		if !ok {
+			if l, learned := t.learned[id]; learned {
+				a, ok = l.addr, true
+			}
+		}
+		if !ok || a != p.addr {
 			p.close()
 			delete(t.peers, id)
 		}
@@ -111,6 +133,7 @@ func (t *Transport) SetPeers(addrs map[qpb.ReplicaID]string) {
 	for id, a := range addrs {
 		if id != t.cfg.ID {
 			t.addrs[id] = a
+			delete(t.learned, id)
 		}
 	}
 }
@@ -143,7 +166,11 @@ func (t *Transport) peer(id qpb.ReplicaID) *peer {
 	}
 	addr, ok := t.addrs[id]
 	if !ok {
-		return nil
+		l, learned := t.learned[id]
+		if !learned {
+			return nil
+		}
+		addr = l.addr
 	}
 	p := &peer{t: t, id: id, addr: addr, q: make(chan []byte, t.cfg.QueueSize), stop: make(chan struct{})}
 	t.peers[id] = p
@@ -174,30 +201,83 @@ func (t *Transport) Close() error {
 	return err
 }
 
+type learnedAddr struct {
+	addr string
+	seen time.Time
+}
+
 type hello struct {
 	ClusterID uint64
 	From, To  qpb.ReplicaID
+	Addr      string // the sender's advertised address
 }
 
 func writeHello(w io.Writer, h hello) error {
-	var b [28]byte
+	if len(h.Addr) > maxAddrLen {
+		return errors.New("tcp: advertised address too long")
+	}
+	b := make([]byte, 30, 30+len(h.Addr))
 	binary.BigEndian.PutUint32(b[0:], magic)
 	binary.BigEndian.PutUint64(b[4:], h.ClusterID)
 	binary.BigEndian.PutUint64(b[12:], uint64(h.From))
 	binary.BigEndian.PutUint64(b[20:], uint64(h.To))
-	_, err := w.Write(b[:])
+	binary.BigEndian.PutUint16(b[28:], uint16(len(h.Addr)))
+	b = append(b, h.Addr...)
+	_, err := w.Write(b)
 	return err
 }
 
 func readHello(r io.Reader) (hello, error) {
-	var b [28]byte
+	var b [30]byte
 	if _, err := io.ReadFull(r, b[:]); err != nil {
 		return hello{}, err
 	}
 	if binary.BigEndian.Uint32(b[0:]) != magic {
 		return hello{}, errors.New("tcp: bad magic")
 	}
-	return hello{ClusterID: binary.BigEndian.Uint64(b[4:]), From: qpb.ReplicaID(binary.BigEndian.Uint64(b[12:])), To: qpb.ReplicaID(binary.BigEndian.Uint64(b[20:]))}, nil
+	h := hello{ClusterID: binary.BigEndian.Uint64(b[4:]), From: qpb.ReplicaID(binary.BigEndian.Uint64(b[12:])), To: qpb.ReplicaID(binary.BigEndian.Uint64(b[20:]))}
+	n := binary.BigEndian.Uint16(b[28:])
+	if n > maxAddrLen {
+		return hello{}, errors.New("tcp: advertised address too long")
+	}
+	a := make([]byte, n)
+	if _, err := io.ReadFull(r, a); err != nil {
+		return hello{}, err
+	}
+	h.Addr = string(a)
+	return h, nil
+}
+
+// learn records the address a peer the address book does not list
+// advertised, so that it can be answered.
+func (t *Transport) learn(h hello) {
+	if h.Addr == "" || h.From == t.cfg.ID || h.From == qpb.None {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, listed := t.addrs[h.From]; listed {
+		return
+	}
+	now := time.Now()
+	for id, l := range t.learned {
+		if now.Sub(l.seen) > learnedTTL {
+			delete(t.learned, id)
+			if p := t.peers[id]; p != nil {
+				if _, listed := t.addrs[id]; !listed {
+					p.close()
+					delete(t.peers, id)
+				}
+			}
+		}
+	}
+	if old, ok := t.learned[h.From]; ok && old.addr != h.Addr {
+		if p := t.peers[h.From]; p != nil {
+			p.close()
+			delete(t.peers, h.From)
+		}
+	}
+	t.learned[h.From] = learnedAddr{addr: h.Addr, seen: now}
 }
 
 func (t *Transport) accept() {
@@ -251,9 +331,11 @@ func (t *Transport) serve(c net.Conn) {
 		t.cfg.Logger.Warn("refusing connection", "cluster", h.ClusterID, "to", uint64(h.To), "from", uint64(h.From))
 		return
 	}
+	t.learn(h)
 	_ = c.SetReadDeadline(time.Time{})
 	var lb [4]byte
 	buf := make([]byte, 0, 4096)
+	lastLearn := time.Now()
 	for {
 		if _, err := io.ReadFull(r, lb[:]); err != nil {
 			return
@@ -280,6 +362,10 @@ func (t *Transport) serve(c net.Conn) {
 			return
 		}
 		t.cfg.Handler(m)
+		if now := time.Now(); now.Sub(lastLearn) > learnedTTL/6 {
+			lastLearn = now
+			t.learn(h) // keep a learned address alive while the peer talks
+		}
 	}
 }
 
@@ -347,7 +433,7 @@ func (p *peer) dial() (net.Conn, error) {
 		return nil, err
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(p.t.cfg.WriteTimeout))
-	if err := writeHello(c, hello{ClusterID: p.t.cfg.ClusterID, From: p.t.cfg.ID, To: p.id}); err != nil {
+	if err := writeHello(c, hello{ClusterID: p.t.cfg.ClusterID, From: p.t.cfg.ID, To: p.id, Addr: p.t.cfg.Advertise}); err != nil {
 		_ = c.Close()
 		return nil, err
 	}

@@ -33,10 +33,11 @@ system needs:
 | `quepaxa` (root) | Sans-I/O core. `RawNode` follows the shape of etcd's `raft.RawNode`: `Tick`, `Step`, `Propose`, `ProposeConfChange`, `Ready`, `Advance`. Standard library only. |
 | `qpb` | Messages and entries, with a hand-written binary codec (fuzzed). |
 | `vfs`, `wal`, `walstore` | Filesystem abstraction with a power-loss model; a CRC-chained, segmented WAL; durable storage for the core. |
-| `transport/tcp`, `transport/memnet` | TCP transport (optional mutual TLS, cluster/sender handshake) and an in-process network. |
+| `transport/tcp`, `transport/memnet` | TCP transport (mutual TLS helper, cluster/sender handshake) and an in-process network. |
 | `node` | Runtime: Ready loop, `StateMachine` interface, propose and read-barrier futures, snapshots. |
 | `kv` | Replicated KV state machine with client sessions (exactly-once). |
-| `server`, `client` | HTTP/JSON KV and admin API, Prometheus metrics, failpoints; Go client with endpoint failover. |
+| `embed` | A member embedded in your program: storage (durable or memory-only), transport, runtime and membership helpers around your `StateMachine`. |
+| `server`, `client` | HTTP/JSON KV and admin API (built on `embed`), Prometheus metrics, failpoints; Go client with endpoint failover. |
 | `cmd/quepaxa-kv`, `cmd/quepaxactl`, `cmd/quepaxa-bench` | Server binary, CLI and load generator. |
 | `quepaxatest`, `internal/sim`, `tests/…`, `tla/` | The test framework (below). |
 
@@ -90,8 +91,10 @@ For TLS, see `--peer-cert/--peer-key/--peer-ca` and
 
 ## Using the library
 
-Use the runtime in `node` with your own `StateMachine`, or drive `RawNode`
-yourself:
+Embed a member with `embed.Start` and your own `node.StateMachine`; it
+wires storage, the transport and the runtime, and offers membership changes
+(`AddLearner`, `Promote`, `Remove`, `SafeToDecommission`). Or use the runtime
+in `node` directly, or drive `RawNode` yourself:
 
 ```go
 for rn.HasReady() {

@@ -364,11 +364,16 @@ func (rn *RawNode) Step(m qpb.Message) error {
 		if m.Commit > p.commit {
 			p.commit = m.Commit
 		}
-		// A lagging replica that is not in our newest configuration (for
-		// example, one removed while it was behind) gets no heartbeats from
-		// us, and so might never learn that it lags. Answer it.
-		if m.Commit < rn.durableCommit && !rn.confs.empty() && rn.now >= p.lastSent+uint64(rn.cfg.HeartbeatTicks) {
-			if _, member := rn.confs.latest().Member(m.From); !member {
+		// A replica that is not in our newest configuration gets no regular
+		// heartbeats from us. Answer it if it lags (for example, one removed
+		// while it was behind, which would otherwise never learn that it
+		// lags), and always if it is a removed member: it waits for its
+		// decommission gate, which needs our watermark, and in ephemeral
+		// mode a peer it stops hearing from no longer counts towards it.
+		// The answers stop when the removed member stops talking.
+		if !rn.confs.empty() && rn.now >= p.lastSent+uint64(rn.cfg.HeartbeatTicks) {
+			latest := rn.confs.latest()
+			if _, member := latest.Member(m.From); !member && (m.Commit < rn.durableCommit || latest.WasMember(m.From)) {
 				rn.send(qpb.Message{Type: qpb.MsgHeartbeat, To: m.From}, false)
 			}
 		}

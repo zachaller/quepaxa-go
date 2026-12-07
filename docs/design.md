@@ -193,9 +193,12 @@ between the snapshot and the HardState.
   regular heartbeats, so without this it would never learn it lags.
 - **Removed members still hear heartbeats.** Members keep heartbeating a
   removed member until its decommission gate holds on their side, and for a
-  few suspect timeouts after that. A leaver on an idle cluster otherwise
-  never learns the watermarks it waits for, because nothing else is sent to
-  a non-member.
+  few suspect timeouts after that, and they answer every message from a
+  removed member with a heartbeat (rate-limited). A leaver on an idle
+  cluster otherwise never learns the watermarks it waits for, because
+  nothing else is sent to a non-member; and in ephemeral mode a peer it
+  stops hearing from no longer counts towards its gate. The answers stop
+  when the leaver stops.
 - **ID high-water mark.** A configuration records `MaxID`, the highest ID
   that has ever been a member, instead of a list of removed IDs. `AddLearner`
   requires an ID above it, and a member is "removed" exactly when its ID is
@@ -288,6 +291,24 @@ There are three hedging policies:
   are rejected as stale.
 
 ## 8. Runtime and KV service
+
+- **`embed`** runs a member inside another program: storage (a `walstore`
+  data directory, or memory with `Ephemeral`), the TCP transport and the
+  `node` runtime, around the program's `StateMachine`. It offers
+  `AddLearner`, `Promote` (with the promotion gate), `Remove`,
+  `SafeToDecommission` and `View`. Peer addresses travel in member contexts;
+  a removed member's address is kept until its gate has held for
+  `AddressGrace`. The `server` package is built on it.
+- **Peer handshake.** A TCP connection starts with the cluster ID, the
+  sender, the recipient and the sender's advertised address. A peer that
+  the address book does not list (a member removed while partitioned, whose
+  address the others have since dropped) is answered at that address for as
+  long as it keeps talking; a listed address is never replaced this way.
+  `tcp.MutualTLS` builds a mutually authenticated TLS configuration that
+  verifies a fixed server name, so members can share one certificate. An
+  ephemeral `embed` member refuses to start without peer TLS unless
+  `InsecurePeers` is set: the peer port accepts proposals, membership
+  changes included, from anyone who can connect.
 
 - **`node`** drives one `RawNode` from one goroutine:
   1. tick;
