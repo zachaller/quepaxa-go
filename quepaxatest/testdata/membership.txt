@@ -39,7 +39,7 @@ stabilize
 3->1 RecordReply slot=1 req=4 step=4 first=<H,1.1.1,noop> prev=nil commit=0
 > 1 handling Ready
   Decision slot=1 [b1.1.1/1]
-  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  Committed slot=1 b1.1.1[0] ConfChange "\x02\x00\x04\x00\x00\x00\x00" effective=3
   CommitIndex 1
   Msg 1->2 Decide 1:[b1.1.1/1] commit=0
   Msg 1->3 Decide 1:[b1.1.1/1] commit=0
@@ -51,11 +51,11 @@ stabilize
   Msg 1->3 Record slot=2 step=4 <H,1.1.2,noop> commit=1
 > 2 handling Ready
   Decision slot=1 [b1.1.1/1]
-  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  Committed slot=1 b1.1.1[0] ConfChange "\x02\x00\x04\x00\x00\x00\x00" effective=3
   CommitIndex 1
 > 3 handling Ready
   Decision slot=1 [b1.1.1/1]
-  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
+  Committed slot=1 b1.1.1[0] ConfChange "\x02\x00\x04\x00\x00\x00\x00" effective=3
   CommitIndex 1
 1->2 Record slot=2 step=4 <H,1.1.2,noop> commit=1
 1->3 Record slot=2 step=4 <H,1.1.2,noop> commit=1
@@ -120,7 +120,7 @@ stabilize
 3->1 RecordReply slot=3 req=4 step=4 first=<H,1.1.3,noop> prev=nil commit=2
 > 1 handling Ready
   Decision slot=3 [b1.1.2/1]
-  Committed slot=3 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=5
+  Committed slot=3 b1.1.2[0] ConfChange "\x02\x01\x04\x00\x00\x00\x00" effective=5
   CommitIndex 3
   Msg 1->2 Decide 3:[b1.1.2/1] commit=2
   Msg 1->3 Decide 3:[b1.1.2/1] commit=2
@@ -134,11 +134,11 @@ stabilize
   Msg 1->3 Record slot=4 step=4 <H,1.1.4,noop> commit=3
 > 2 handling Ready
   Decision slot=3 [b1.1.2/1]
-  Committed slot=3 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=5
+  Committed slot=3 b1.1.2[0] ConfChange "\x02\x01\x04\x00\x00\x00\x00" effective=5
   CommitIndex 3
 > 3 handling Ready
   Decision slot=3 [b1.1.2/1]
-  Committed slot=3 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=5
+  Committed slot=3 b1.1.2[0] ConfChange "\x02\x01\x04\x00\x00\x00\x00" effective=5
   CommitIndex 3
 > 4 handling Ready
   Decision slot=3 [b1.1.2/1]
@@ -279,7 +279,7 @@ stabilize
 4->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=0
 > 1 handling Ready
   Decision slot=7 [b1.1.5/1]
-  Committed slot=7 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=9
+  Committed slot=7 b1.1.5[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=9
   CommitIndex 7
   Msg 1->2 Decide 7:[b1.1.5/1] commit=6
   Msg 1->3 Decide 7:[b1.1.5/1] commit=6
@@ -294,11 +294,11 @@ stabilize
   Msg 1->4 Record slot=8 step=4 <H,1.1.8,noop> commit=7
 > 2 handling Ready
   Decision slot=7 [b1.1.5/1]
-  Committed slot=7 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=9
+  Committed slot=7 b1.1.5[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=9
   CommitIndex 7
 > 3 handling Ready
   Decision slot=7 [b1.1.5/1]
-  Committed slot=7 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=9
+  Committed slot=7 b1.1.5[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=9
   CommitIndex 7
 > 4 handling Ready
   Decision slot=7 [b1.1.5/1]
@@ -406,11 +406,11 @@ run n=10
 > 4 handling Ready
   Decision slot=1 [b1.1.1/1]
   Decision slot=2 noop
-  Committed slot=1 b1.1.1[0] ConfChange "\x01\x00\x04\x00\x00\x00\x00" effective=3
-  Committed slot=3 b1.1.2[0] ConfChange "\x01\x01\x04\x00\x00\x00\x00" effective=5
+  Committed slot=1 b1.1.1[0] ConfChange "\x02\x00\x04\x00\x00\x00\x00" effective=3
+  Committed slot=3 b1.1.2[0] ConfChange "\x02\x01\x04\x00\x00\x00\x00" effective=5
   Committed slot=5 b1.1.3[0] Normal "a"
   Committed slot=6 b1.1.4[0] Normal "b"
-  Committed slot=7 b1.1.5[0] ConfChange "\x01\x02\x03\x00\x00\x00\x00" effective=9
+  Committed slot=7 b1.1.5[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=9
   Committed slot=9 b1.1.6[0] Normal "c"
   Committed slot=10 b1.1.7[0] Normal "d"
   CommitIndex 10

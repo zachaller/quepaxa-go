@@ -51,6 +51,12 @@ type Config struct {
 	// machine (at least the snapshot index). Committed entries are emitted
 	// from Applied+1.
 	Applied uint64
+	// Ephemeral declares that replicas keep their state only in memory: a
+	// replica that fails is gone for good and comes back, if at all, as a
+	// new member with a new ID. The decommission gate and ConfSettled then
+	// stop counting peers suspected of having failed, since their copies
+	// may no longer exist. Every replica of a cluster must agree on this.
+	Ephemeral bool
 
 	// HeartbeatTicks is the interval at which an otherwise idle replica
 	// sends its watermark to each peer. Default 2.

@@ -20,7 +20,9 @@ system needs:
 - catch-up and snapshots with a compaction floor;
 - membership changes through a Lamport α-window, with a decommission gate;
 - storage-identity binding;
-- agreed leader tuning.
+- agreed leader tuning;
+- an optional memory-only mode for deployments without disks, where every
+  restart joins as a new member (`Config.Ephemeral`).
 
 [`docs/design.md`](docs/design.md) argues the safety of each extension.
 

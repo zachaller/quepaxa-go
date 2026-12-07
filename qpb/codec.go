@@ -7,8 +7,15 @@ import (
 )
 
 // Version is the encoding version written at the start of every top-level
-// encoded object. Decoders reject other versions.
-const Version uint8 = 1
+// encoded object. Decoders accept this version and every version back to
+// MinVersion, and reject others.
+//
+// Version 2 replaced Config.Removed (a list of removed IDs) with
+// Config.MaxID; a version-1 Removed list decodes into MaxID.
+const Version uint8 = 2
+
+// MinVersion is the oldest encoding version decoders accept.
+const MinVersion uint8 = 1
 
 // Decoding limits. They bound the memory a malformed input can make the
 // decoder allocate before the input is found to be invalid.
@@ -37,6 +44,7 @@ type decoder struct {
 	buf []byte
 	off int
 	err error
+	ver uint8 // encoding version, set by version()
 }
 
 func (d *decoder) fail(format string, args ...any) {
@@ -141,9 +149,11 @@ func (d *decoder) count(minSize int) int {
 }
 
 func (d *decoder) version() {
-	if v := d.u8(); d.err == nil && v != Version {
+	v := d.u8()
+	if d.err == nil && (v < MinVersion || v > Version) {
 		d.fail("unsupported version %d", v)
 	}
+	d.ver = v
 }
 
 func (d *decoder) finish() error {
@@ -286,7 +296,7 @@ func (e *encoder) config(c Config) {
 	}
 	e.ids(c.HedgeOrder)
 	e.uv(c.HedgeEpoch)
-	e.ids(c.Removed)
+	e.uv(uint64(c.MaxID))
 }
 
 func (d *decoder) config() Config {
@@ -307,7 +317,16 @@ func (d *decoder) config() Config {
 	}
 	c.HedgeOrder = d.ids()
 	c.HedgeEpoch = d.uv()
-	c.Removed = d.ids()
+	if d.ver == 1 {
+		// Version 1 listed removed IDs; IDs were never reused, so the
+		// highest of them (or of the members) is the high-water mark.
+		for _, id := range d.ids() {
+			c.MaxID = max(c.MaxID, id)
+		}
+		c.MaxID = max(c.MaxID, c.HighestID())
+	} else {
+		c.MaxID = ReplicaID(d.uv())
+	}
 	return c
 }
 

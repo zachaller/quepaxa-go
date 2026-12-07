@@ -162,7 +162,7 @@ between the snapshot and the HardState.
 
   Invalid changes are rejected deterministically. Examples:
   - an unknown ID;
-  - a reused ID;
+  - a reused ID, or any ID not above every ID ever used (see below);
   - removing the last voter;
   - a stale tuning epoch.
 
@@ -191,6 +191,63 @@ between the snapshot and the HardState.
 - **Lagging non-members.** A replica answers messages from a lagging
   non-member with a heartbeat. A member removed while it was behind gets no
   regular heartbeats, so without this it would never learn it lags.
+- **Removed members still hear heartbeats.** Members keep heartbeating a
+  removed member until its decommission gate holds on their side, and for a
+  few suspect timeouts after that. A leaver on an idle cluster otherwise
+  never learns the watermarks it waits for, because nothing else is sent to
+  a non-member.
+- **ID high-water mark.** A configuration records `MaxID`, the highest ID
+  that has ever been a member, instead of a list of removed IDs. `AddLearner`
+  requires an ID above it, and a member is "removed" exactly when its ID is
+  at most `MaxID` and it is not in the configuration. The state stays the
+  same size however many members come and go. This is the version 2
+  encoding; version 2 still decodes version 1 (the highest listed ID becomes
+  `MaxID`). Mixed-version clusters are not supported.
+- **Batches from non-members.** A batch is applied only if its origin is a
+  member of the newest decided configuration when its slot is applied.
+  Every replica applies the same decided prefix, so every replica drops the
+  same batches. When a member is removed, its deduplication state is
+  dropped, which keeps that state bounded by the membership. A removed
+  replica's `Propose` fails with `ErrRemoved`, and the `node` runtime fails
+  its waiting proposals with `ErrRemoved`: they were not applied and never
+  will be. If the replica learns of its own removal from a snapshot, which
+  no longer says whether an earlier proposal was applied first, they fail
+  with `ErrOutcomeUnknown` instead.
+- **Settled.** `RawNode.ConfSettled` (and `Status.Settled`) reports that
+  the cluster has absorbed its newest configuration:
+  - that configuration already governs the next slot;
+  - none of its voters is suspected;
+  - a majority of them durably hold every slot before it took effect.
+
+  `Status.Effective` is the configuration governing the next slot.
+
+### 5.1 Memory-only members
+
+`Config.Ephemeral` is for deployments with no disks, such as a Kubernetes
+Deployment. A crash then destroys a replica for good. The rules:
+
+- **Every process start is a new member** with a new ID and storage UUID.
+  Reusing an ID after a restart is the recorder-amnesia bug (the simulator
+  canary `ephemeral-same-id-restart`).
+- **The decommission gate does not count suspected peers.** A peer that may
+  have died may have lost its copy along with its memory.
+- **Repair budget.** The cluster survives `f = (n−1)/2` permanent losses
+  per *repair window*. The window closes only when the cluster is settled
+  again: `ConfSettled` holds, the configuration is back to full size, and
+  all its voters are alive. A second loss inside the window can lose
+  acknowledged writes or the whole store. Graceful replacements (add a
+  learner, promote it, remove the leaver after its gate) spend no budget.
+  The weaker rule "the window closes once no dead member is left in the
+  configuration" is not enough: TLA+ refutes it
+  (`Reconfig_canary_draftBudget`) and so does the simulator
+  (`ephemeral-draft-budget`).
+- **Replacement order.** Remove a dead voter first, then add its
+  replacement. Adding first passes through an even-sized configuration in
+  which the newcomer is in every quorum. For a graceful leaver, add first.
+- **One change at a time, and never abandon one.** A proposed change can be
+  decided arbitrarily late. A supervisor keeps it as pending until it is
+  seen applied, and re-proposes only that change, so two different changes
+  can never both apply.
 
 ## 6. Catch-up, compaction and snapshots
 
@@ -263,6 +320,9 @@ There are three hedging policies:
     `quepaxa-bench`.
 
 ## 9. Known limitations
+
+- Memory-only mode loses everything if a majority of the voters is lost
+  within one repair window; see section 5.1.
 
 - Values travel by value. Replies elide values equal to the request's, but
   there is no value-by-reference scheme for large batches.

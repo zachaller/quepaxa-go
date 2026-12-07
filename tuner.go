@@ -32,6 +32,16 @@ func (t *tuner) init() {
 
 func (t *tuner) tick(rn *RawNode) {}
 
+// prune forgets measurements of replicas that are no longer voters.
+func (t *tuner) prune(c *qpb.Config) {
+	for id := range t.avg {
+		if !c.IsVoter(id) {
+			delete(t.avg, id)
+			delete(t.samples, id)
+		}
+	}
+}
+
 func epochOf(k, length uint64) uint64 { return (k - 1) / length }
 
 // onCommit is called when the decided prefix advances from prev.

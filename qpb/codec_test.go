@@ -2,6 +2,7 @@ package qpb
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"math/rand/v2"
 	"reflect"
@@ -81,7 +82,7 @@ func (g gen) config() Config {
 		Params:     ClusterParams{ClusterID: g.u64(), Alpha: g.u64(), Policy: Policy(g.r.IntN(3)), EpochLength: g.u64()},
 		HedgeOrder: g.ids(),
 		HedgeEpoch: g.u64(),
-		Removed:    g.ids(),
+		MaxID:      ReplicaID(g.u64()),
 	}
 	if n := g.r.IntN(4); n > 0 {
 		c.Members = make([]Member, n)
@@ -357,4 +358,126 @@ func BenchmarkUnmarshalRecord(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// Version 1 encodings, produced by the version 1 encoder (the Config of
+// that version listed removed IDs instead of MaxID).
+const (
+	v1Snapshot             = "010c010a0704000003042c00000642010009630000020409000601020305070800057374617465"
+	v1SnapshotRemovedAbove = "010c010a0704000003042c0000064201000963000002040900070102030507080b0000"
+	v1ConfChange           = "01000cbc09000000"
+)
+
+func mustHex(t testing.TB, s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestDecodeVersion1: version 2 decodes what version 1 wrote. The removed
+// list becomes the high-water mark MaxID: the highest ID ever used.
+func TestDecodeVersion1(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hex   string
+		maxID ReplicaID
+		data  string
+	}{
+		{"removed below the highest member", v1Snapshot, 9, "state"},
+		{"removed above every member", v1SnapshotRemovedAbove, 11, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := UnmarshalSnapshot(mustHex(t, tc.hex))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Meta.Index != 12 || len(s.Meta.Configs) != 1 || s.Meta.Configs[0].Effective != 10 || string(s.Data) != tc.data {
+				t.Fatalf("decoded %+v", s)
+			}
+			c := s.Meta.Configs[0].Config
+			if c.MaxID != tc.maxID {
+				t.Fatalf("MaxID = %d, want %d", c.MaxID, tc.maxID)
+			}
+			want := []Member{{ID: 4, UUID: 44}, {ID: 6, UUID: 66, Learner: true}, {ID: 9, UUID: 99}}
+			if !reflect.DeepEqual(c.Members, want) || !reflect.DeepEqual(c.HedgeOrder, []ReplicaID{4, 9}) || c.Params.ClusterID != 7 || c.Params.Alpha != 4 {
+				t.Fatalf("decoded config %+v", c)
+			}
+			for _, id := range []ReplicaID{1, 2, 3, 5, 7, 8} {
+				if !c.WasMember(id) {
+					t.Errorf("WasMember(%d) = false for an ID the v1 config listed as removed", id)
+				}
+			}
+			// Re-encoded, it is version 2 and round-trips.
+			b := MarshalSnapshot(s)
+			if b[0] != Version {
+				t.Fatalf("re-encoded with version %d", b[0])
+			}
+			s2, err := UnmarshalSnapshot(b)
+			if err != nil || !reflect.DeepEqual(s2, s) {
+				t.Fatalf("v2 round trip: %v\n%+v\n%+v", err, s, s2)
+			}
+		})
+	}
+	cc, err := UnmarshalConfChange(mustHex(t, v1ConfChange))
+	if err != nil || !reflect.DeepEqual(cc, ConfChange{Type: ConfAddLearner, ID: 12, UUID: 1212}) {
+		t.Fatalf("v1 conf change: %+v, %v", cc, err)
+	}
+}
+
+// encodeConfigV1 writes c in the version 1 layout, with the given removed IDs.
+func encodeConfigV1(c Config, removed []ReplicaID) []byte {
+	e := encoder{}
+	e.u8(1)
+	e.uv(c.Params.ClusterID)
+	e.uv(c.Params.Alpha)
+	e.u8(uint8(c.Params.Policy))
+	e.uv(c.Params.EpochLength)
+	e.uv(uint64(len(c.Members)))
+	for _, m := range c.Members {
+		e.uv(uint64(m.ID))
+		e.uv(m.UUID)
+		e.bool(m.Learner)
+		e.bytes(m.Context)
+	}
+	e.ids(c.HedgeOrder)
+	e.uv(c.HedgeEpoch)
+	e.ids(removed)
+	return e.buf
+}
+
+// FuzzDecodeConfigVersion1: any version 1 config decodes to the same config
+// with MaxID the highest of its member and removed IDs, and then
+// round-trips through version 2.
+func FuzzDecodeConfigVersion1(f *testing.F) {
+	for i := uint64(0); i < 16; i++ {
+		f.Add(i, i*31+7)
+	}
+	f.Fuzz(func(t *testing.T, s1, s2 uint64) {
+		g := gen{rand.New(rand.NewPCG(s1, s2))}
+		c := g.config()
+		c.MaxID = 0
+		removed := g.ids()
+		want := c.HighestID()
+		for _, id := range removed {
+			want = max(want, id)
+		}
+		got, err := UnmarshalConfig(encodeConfigV1(c, removed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.MaxID != want {
+			t.Fatalf("MaxID = %d, want %d (members %v, removed %v)", got.MaxID, want, c.Members, removed)
+		}
+		got.MaxID = 0
+		if !reflect.DeepEqual(got, c) {
+			t.Fatalf("v1 decode changed the config\n%+v\n%+v", c, got)
+		}
+		got.MaxID = want
+		back, err := UnmarshalConfig(MarshalConfig(got))
+		if err != nil || !reflect.DeepEqual(back, got) {
+			t.Fatalf("v2 round trip: %v", err)
+		}
+	})
 }

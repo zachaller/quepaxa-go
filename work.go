@@ -24,7 +24,7 @@ func (rn *RawNode) addWork(b qpb.Batch, own bool) {
 	if _, ok := rn.work[b.ID]; ok {
 		return
 	}
-	if _, ok := rn.decidedBatch[b.ID]; ok || rn.dedup.done(b.ID) {
+	if _, ok := rn.decidedBatch[b.ID]; ok || rn.batchDone(b.ID) {
 		return
 	}
 	rn.work[b.ID] = &workItem{batch: b, own: own, since: rn.now, inFlight: map[uint64]struct{}{}}

@@ -1,0 +1,268 @@
+# Memory-only (ephemeral) members. IDs are never reused, batches from a
+# removed member are dropped the same way everywhere, and an idle removed
+# member still learns when it is safe to decommission.
+
+add-nodes n=3 alpha=2 ephemeral=true
+----
+added 3 nodes: voters=[1 2 3] order=[1 2 3]
+
+settle
+----
+ok
+
+add-learner id=4 via=1
+----
+started learner 4; proposed AddLearner at 1
+
+settle n=3
+----
+ok
+
+propose-conf-change id=1 type=promote target=4
+----
+proposed Promote b1.1.2
+
+settle n=3
+----
+ok
+
+propose id=1 data=a
+----
+proposed b1.1.3
+
+settle n=2
+----
+ok
+
+# The leader decides 3's removal in one slot. Before it learns of the
+# removal, 3 forwards a batch x, which lands in the next slot: every replica
+# drops it in the same way, so x is never applied.
+propose-conf-change id=1 type=remove target=3
+----
+proposed Remove b1.1.4
+
+propose id=3 data=x
+----
+proposed b3.1.1
+
+process-ready 3
+----
+> 3 handling Ready
+  Msg 3->1 Forward b3.1.1 commit=5
+
+deliver-msgs 1
+----
+3->1 Forward b3.1.1 commit=5
+
+stabilize
+----
+> 1 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.4/1]> agg=<H,1.1.6,[b1.1.4/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b3.1.1/1]> agg=<H,1.1.7,[b3.1.1/1]> prev=nil
+  Msg 1->2 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+  Msg 1->3 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+  Msg 1->4 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+  Msg 1->2 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+  Msg 1->3 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+  Msg 1->4 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+1->2 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+1->2 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+1->3 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+1->3 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+1->4 Record slot=6 step=4 <H,1.1.6,[b1.1.4/1]> commit=5
+1->4 Record slot=7 step=4 <H,1.1.7,[b3.1.1/1]> commit=5
+> 2 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.4/1]> agg=<H,1.1.6,[b1.1.4/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b3.1.1/1]> agg=<H,1.1.7,[b3.1.1/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+  MsgAfterSync 2->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+> 3 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.4/1]> agg=<H,1.1.6,[b1.1.4/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b3.1.1/1]> agg=<H,1.1.7,[b3.1.1/1]> prev=nil
+  MsgAfterSync 3->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+  MsgAfterSync 3->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+> 4 handling Ready
+  Recorder slot=6 step=4 first=<H,1.1.6,[b1.1.4/1]> agg=<H,1.1.6,[b1.1.4/1]> prev=nil
+  Recorder slot=7 step=4 first=<H,1.1.7,[b3.1.1/1]> agg=<H,1.1.7,[b3.1.1/1]> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=0
+  MsgAfterSync 4->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=0
+2->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+2->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+3->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=5
+3->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=5
+4->1 RecordReply slot=6 req=4 step=4 first=<H,1.1.6,noop> prev=nil commit=0
+4->1 RecordReply slot=7 req=4 step=4 first=<H,1.1.7,noop> prev=nil commit=0
+> 1 handling Ready
+  Decision slot=6 [b1.1.4/1]
+  Decision slot=7 [b3.1.1/1]
+  Committed slot=6 b1.1.4[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=8
+  CommitIndex 7
+  Msg 1->2 Decide 6:[b1.1.4/1] commit=5
+  Msg 1->3 Decide 6:[b1.1.4/1] commit=5
+  Msg 1->4 Decide 6:[b1.1.4/1] commit=5
+  Msg 1->2 Decide 7:[b3.1.1/1] commit=5
+  Msg 1->3 Decide 7:[b3.1.1/1] commit=5
+  Msg 1->4 Decide 7:[b3.1.1/1] commit=5
+1->2 Decide 6:[b1.1.4/1] commit=5
+1->2 Decide 7:[b3.1.1/1] commit=5
+1->3 Decide 6:[b1.1.4/1] commit=5
+1->3 Decide 7:[b3.1.1/1] commit=5
+1->4 Decide 6:[b1.1.4/1] commit=5
+1->4 Decide 7:[b3.1.1/1] commit=5
+> 2 handling Ready
+  Decision slot=6 [b1.1.4/1]
+  Decision slot=7 [b3.1.1/1]
+  Committed slot=6 b1.1.4[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=8
+  CommitIndex 7
+> 3 handling Ready
+  Decision slot=6 [b1.1.4/1]
+  Decision slot=7 [b3.1.1/1]
+  Committed slot=6 b1.1.4[0] ConfChange "\x02\x02\x03\x00\x00\x00\x00" effective=8
+  CommitIndex 7
+> 4 handling Ready
+  Decision slot=6 [b1.1.4/1]
+  Decision slot=7 [b3.1.1/1]
+
+settle n=3
+----
+ok
+
+conf id=1
+----
+latest: voters=[1 2 4] order=[1 2 4] max-id=4
+effective: voters=[1 2 4] order=[1 2 4]
+settled=true removed=false
+
+log id=1
+----
+a
+
+log id=2
+----
+a
+
+log id=4
+----
+a
+
+log id=3
+----
+a
+
+# Now 3 knows; its proposals fail at once.
+propose id=3 data=y
+----
+error: quepaxa: this replica has been removed from the cluster
+
+conf id=3
+----
+latest: voters=[1 2 4] order=[1 2 4] max-id=4
+effective: voters=[1 2 4] order=[1 2 4]
+settled=true removed=true
+
+# Nobody proposes anything. Heartbeats still reach the removed member, so it
+# learns that the new configuration has passed its removal.
+settle n=10
+----
+ok
+
+safe-to-decommission id=3 target=3
+----
+true
+
+safe-to-decommission id=1 target=3
+----
+true
+
+conf id=1
+----
+latest: voters=[1 2 4] order=[1 2 4] max-id=4
+effective: voters=[1 2 4] order=[1 2 4]
+settled=true removed=false
+
+# ID 3 was used once and is never reused. A new member takes a new ID.
+propose-conf-change id=1 type=add-learner target=3
+----
+proposed AddLearner b1.1.5
+
+propose-conf-change id=1 type=add-learner target=5
+----
+proposed AddLearner b1.1.6
+
+stabilize 1 2 4
+----
+> 1 handling Ready
+  Recorder slot=8 step=4 first=<H,1.1.8,[b1.1.5/1]> agg=<H,1.1.8,[b1.1.5/1]> prev=nil
+  Recorder slot=9 step=4 first=<H,1.1.9,[b1.1.6/1]> agg=<H,1.1.9,[b1.1.6/1]> prev=nil
+  Msg 1->2 Record slot=8 step=4 <H,1.1.8,[b1.1.5/1]> commit=7
+  Msg 1->4 Record slot=8 step=4 <H,1.1.8,[b1.1.5/1]> commit=7
+  Msg 1->2 Record slot=9 step=4 <H,1.1.9,[b1.1.6/1]> commit=7
+  Msg 1->4 Record slot=9 step=4 <H,1.1.9,[b1.1.6/1]> commit=7
+1->2 Record slot=8 step=4 <H,1.1.8,[b1.1.5/1]> commit=7
+1->2 Record slot=9 step=4 <H,1.1.9,[b1.1.6/1]> commit=7
+1->4 Record slot=8 step=4 <H,1.1.8,[b1.1.5/1]> commit=7
+1->4 Record slot=9 step=4 <H,1.1.9,[b1.1.6/1]> commit=7
+> 2 handling Ready
+  Recorder slot=8 step=4 first=<H,1.1.8,[b1.1.5/1]> agg=<H,1.1.8,[b1.1.5/1]> prev=nil
+  Recorder slot=9 step=4 first=<H,1.1.9,[b1.1.6/1]> agg=<H,1.1.9,[b1.1.6/1]> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=8 req=4 step=4 first=<H,1.1.8,noop> prev=nil commit=7
+  MsgAfterSync 2->1 RecordReply slot=9 req=4 step=4 first=<H,1.1.9,noop> prev=nil commit=7
+> 4 handling Ready
+  Recorder slot=8 step=4 first=<H,1.1.8,[b1.1.5/1]> agg=<H,1.1.8,[b1.1.5/1]> prev=nil
+  Recorder slot=9 step=4 first=<H,1.1.9,[b1.1.6/1]> agg=<H,1.1.9,[b1.1.6/1]> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=8 req=4 step=4 first=<H,1.1.8,noop> prev=nil commit=7
+  MsgAfterSync 4->1 RecordReply slot=9 req=4 step=4 first=<H,1.1.9,noop> prev=nil commit=7
+2->1 RecordReply slot=8 req=4 step=4 first=<H,1.1.8,noop> prev=nil commit=7
+2->1 RecordReply slot=9 req=4 step=4 first=<H,1.1.9,noop> prev=nil commit=7
+4->1 RecordReply slot=8 req=4 step=4 first=<H,1.1.8,noop> prev=nil commit=7
+4->1 RecordReply slot=9 req=4 step=4 first=<H,1.1.9,noop> prev=nil commit=7
+> 1 handling Ready
+  Decision slot=8 [b1.1.5/1]
+  Decision slot=9 [b1.1.6/1]
+  Committed slot=8 b1.1.5[0] ConfChange "\x02\x00\x03\x00\x00\x00\x00" rejected: replica ID is not above every ID ever used, and IDs are never reused: 3 <= 4
+  Committed slot=9 b1.1.6[0] ConfChange "\x02\x00\x05\x00\x00\x00\x00" effective=11
+  CommitIndex 9
+  Msg 1->2 Decide 8:[b1.1.5/1] commit=7
+  Msg 1->4 Decide 8:[b1.1.5/1] commit=7
+  Msg 1->2 Decide 9:[b1.1.6/1] commit=7
+  Msg 1->4 Decide 9:[b1.1.6/1] commit=7
+1->2 Decide 8:[b1.1.5/1] commit=7
+1->2 Decide 9:[b1.1.6/1] commit=7
+1->4 Decide 8:[b1.1.5/1] commit=7
+1->4 Decide 9:[b1.1.6/1] commit=7
+> 1 handling Ready
+  Recorder slot=10 step=4 first=<H,1.1.10,noop> agg=<H,1.1.10,noop> prev=nil
+  Msg 1->2 Record slot=10 step=4 <H,1.1.10,noop> commit=9
+  Msg 1->4 Record slot=10 step=4 <H,1.1.10,noop> commit=9
+> 2 handling Ready
+  Decision slot=8 [b1.1.5/1]
+  Decision slot=9 [b1.1.6/1]
+  Committed slot=8 b1.1.5[0] ConfChange "\x02\x00\x03\x00\x00\x00\x00" rejected: replica ID is not above every ID ever used, and IDs are never reused: 3 <= 4
+  Committed slot=9 b1.1.6[0] ConfChange "\x02\x00\x05\x00\x00\x00\x00" effective=11
+  CommitIndex 9
+> 4 handling Ready
+  Decision slot=8 [b1.1.5/1]
+  Decision slot=9 [b1.1.6/1]
+  Committed slot=8 b1.1.5[0] ConfChange "\x02\x00\x03\x00\x00\x00\x00" rejected: replica ID is not above every ID ever used, and IDs are never reused: 3 <= 4
+  Committed slot=9 b1.1.6[0] ConfChange "\x02\x00\x05\x00\x00\x00\x00" effective=11
+  CommitIndex 9
+1->2 Record slot=10 step=4 <H,1.1.10,noop> commit=9
+1->4 Record slot=10 step=4 <H,1.1.10,noop> commit=9
+> 2 handling Ready
+  Recorder slot=10 step=4 first=<H,1.1.10,noop> agg=<H,1.1.10,noop> prev=nil
+  MsgAfterSync 2->1 RecordReply slot=10 req=4 step=4 first=<H,1.1.10,noop> prev=nil commit=9
+> 4 handling Ready
+  Recorder slot=10 step=4 first=<H,1.1.10,noop> agg=<H,1.1.10,noop> prev=nil
+  MsgAfterSync 4->1 RecordReply slot=10 req=4 step=4 first=<H,1.1.10,noop> prev=nil commit=9
+2->1 RecordReply slot=10 req=4 step=4 first=<H,1.1.10,noop> prev=nil commit=9
+4->1 RecordReply slot=10 req=4 step=4 first=<H,1.1.10,noop> prev=nil commit=9
+> 1 handling Ready
+  Decision slot=10 noop
+  Msg 1->2 Decide 10:noop commit=9
+  Msg 1->4 Decide 10:noop commit=9
+1->2 Decide 10:noop commit=9
+1->4 Decide 10:noop commit=9
+> 2 handling Ready
+  Decision slot=10 noop
+> 4 handling Ready
+  Decision slot=10 noop
