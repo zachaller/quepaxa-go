@@ -22,6 +22,9 @@ import (
 // whose outcome is unknown, the key's version is unknown until an
 // operation reports it. A casv on an unknown version with an unknown
 // outcome may or may not have applied: the model is nondeterministic.
+//
+// Operations are partitioned by epoch as well as by key: a new generation
+// starts empty, so each epoch is checked on its own.
 
 type storeState struct {
 	present bool
@@ -150,10 +153,30 @@ func storeStep(state, input, output any) []any {
 
 // StoreModel is the store's specification, partitioned by key.
 var StoreModel = (&porcupine.NondeterministicModel{
-	Partition: KVModel.Partition,
-	Init:      func() []any { return []any{storeState{floor: 1}} },
-	Step:      storeStep,
-	Equal:     func(a, b any) bool { return a.(storeState) == b.(storeState) },
+	Partition: func(history []porcupine.Operation) [][]porcupine.Operation {
+		type pk struct {
+			epoch uint64
+			key   string
+		}
+		by := map[pk][]porcupine.Operation{}
+		var keys []pk
+		for _, op := range history {
+			in := op.Input.(Input)
+			k := pk{in.Epoch, in.Key}
+			if _, ok := by[k]; !ok {
+				keys = append(keys, k)
+			}
+			by[k] = append(by[k], op)
+		}
+		var out [][]porcupine.Operation
+		for _, k := range keys {
+			out = append(out, by[k])
+		}
+		return out
+	},
+	Init:  func() []any { return []any{storeState{floor: 1}} },
+	Step:  storeStep,
+	Equal: func(a, b any) bool { return a.(storeState) == b.(storeState) },
 	DescribeOperation: func(input, output any) string {
 		in := input.(Input)
 		out := output.(Output)

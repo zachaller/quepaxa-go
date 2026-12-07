@@ -14,6 +14,9 @@ type Input struct {
 	Expected      string
 	ExpectPresent bool
 	ExpectVersion uint64 // store traffic: casv
+	// Epoch: store traffic over memberships that may restart the store
+	// (see StoreDriver.EpochOf). Histories are checked per epoch.
+	Epoch uint64
 }
 
 // Output is an operation's observed result.

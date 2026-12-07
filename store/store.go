@@ -74,7 +74,13 @@ type Store struct {
 	sm     *sm
 	node   atomic.Pointer[node.Node]
 	synced atomic.Bool
+	gate   atomic.Pointer[func() error]
 }
+
+// SetWriteGate installs a check run before every write; a write it refuses
+// fails with ErrNotApplied wrapping its error. The membership package uses
+// it to refuse writes until the cluster has formed.
+func (s *Store) SetWriteGate(f func() error) { s.gate.Store(&f) }
 
 // New returns a Store. It does nothing until Run.
 func New(o Options) *Store {
@@ -98,12 +104,19 @@ func New(o Options) *Store {
 func (s *Store) StateMachine() node.StateMachine { return s.sm }
 
 // Run serves the store on n, which must run StateMachine(), until ctx ends
-// or n stops. It proposes log time while some key has a TTL.
+// or n stops. It proposes log time while some key has a TTL. Run may be
+// called again, one call at a time, with a later member using the same
+// state machine (the membership package does this when its process
+// re-registers or a new generation starts; the new member's snapshot
+// replaces the state and resets every watcher).
 func (s *Store) Run(ctx context.Context, n *node.Node) error {
 	if !s.node.CompareAndSwap(nil, n) {
 		return errors.New("store: Run called twice")
 	}
 	defer s.node.Store(nil)
+	// A new member may hold an older state than the last one did: stale
+	// reads wait for its first barrier again.
+	s.synced.Store(false)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -223,6 +236,11 @@ func (s *Store) Touch(ctx context.Context, key string, ttl time.Duration, opts .
 func (s *Store) write(ctx context.Context, o *op) (Result, error) {
 	if len(o.key) > MaxKeySize || len(o.value) > MaxValueSize || len(o.cond.Value) > MaxValueSize {
 		return Result{}, fmt.Errorf("%w: key or value too large", ErrNotApplied)
+	}
+	if g := s.gate.Load(); g != nil && *g != nil {
+		if err := (*g)(); err != nil {
+			return Result{}, fmt.Errorf("%w: %w", ErrNotApplied, err)
+		}
 	}
 	n, err := s.running()
 	if err != nil {

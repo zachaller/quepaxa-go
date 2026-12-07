@@ -1,18 +1,20 @@
 package sim
 
 import (
+	"github.com/zachaller/quepaxa-go/membership"
 	"github.com/zachaller/quepaxa-go/qpb"
 )
 
 // Ephemeral mode models memory-only members (Profile.Ephemeral): a crash
-// destroys a replica for good, and a supervisor repairs the cluster with
-// new members under fresh IDs, the way a Deployment replaces pods:
+// destroys a replica for good, and the membership package's planner
+// repairs the cluster with new members under fresh IDs, the way a
+// Deployment replaces pods:
 //
 //   - a dead member of the latest configuration is removed first, then a
 //     replacement is added as a learner and promoted once caught up;
-//   - with ChurnEveryMs, a healthy cluster is also rolled: a new learner is
-//     promoted and then an old voter leaves gracefully, waiting for its
-//     decommission gate before it exits.
+//   - with ChurnEveryMs, a healthy cluster is also rolled: an old voter
+//     asks to leave, a new learner is promoted, and the leaver is removed
+//     and waits for its decommission gate before it exits.
 //
 // The fault injector follows the repair budget: at most f = (Replicas-1)/2
 // voters are lost per repair window, and the window closes only once the
@@ -81,15 +83,13 @@ func (s *Sim) injectPermanentCrash() {
 	s.crash(r)
 }
 
-// supervise runs every 100ms in ephemeral mode and makes at most one
-// membership change at a time, once the previous one is effective.
-//
-// A proposed change may decide arbitrarily late, so the supervisor keeps
-// it as the pending intent until it is seen applied, re-proposes only that
-// same change, and never replaces it, except that a pending Promote of a
-// member that died becomes a Remove of the same ID. Proposing a different
-// change instead could apply both (the intent discipline of the cluster
-// record in the membership package).
+// supervise runs every 100ms in ephemeral mode. It plays the platform and
+// the reconciler of the membership package: processes register in a
+// cluster record (a new replica starts whenever fewer than Replicas live
+// registrations remain, the way a Deployment replaces pods), and the real
+// membership.Plan decides every change from the record, a member's view
+// and the facts (dead replicas, ready learners). A rolling replacement
+// marks an old voter as leaving; the planner replaces it first.
 func (s *Sim) supervise() {
 	member := s.anyUpMember()
 	if member == nil {
@@ -102,87 +102,65 @@ func (s *Sim) supervise() {
 	if s.settled(member, &c) {
 		s.windowLosses = 0
 	}
-	propose := func(cc qpb.ConfChange) {
-		if p := s.pending; p == nil || p.Type != cc.Type || p.ID != cc.ID {
-			s.pending, s.pendingAt = &cc, s.now
-		}
-		s.guard(member, func() { _, _ = member.rn.ProposeConfChange(cc) })
-		s.drain(member)
-	}
-	if p := s.pending; p != nil {
-		if !applied(&c, p) {
-			if r := s.reps[p.ID]; p.Type == qpb.ConfPromote && (r == nil || r.dead) {
-				s.logf("pending promote of dead %d becomes remove", p.ID)
-				propose(qpb.ConfChange{Type: qpb.ConfRemove, ID: p.ID})
-			} else if s.now >= s.pendingAt+2_000 {
-				s.pendingAt = s.now
-				propose(*p) // lost or slow: the same change again
-			}
-			return
-		}
-		s.pending = nil
-	}
-	if st.Effective.String() != c.String() {
-		return // the last change is not effective yet
-	}
-	for _, m := range c.Members {
-		if r := s.reps[m.ID]; r == nil || r.dead {
-			s.logf("remove dead %d", m.ID)
-			propose(qpb.ConfChange{Type: qpb.ConfRemove, ID: m.ID})
-			return
+	live := 0
+	for _, g := range s.rec.All() {
+		if r := s.reps[g.ID]; r != nil && !r.dead && !s.rec.IsLeaving(g.ID) {
+			live++
 		}
 	}
-	var learner *qpb.Member
-	for i := range c.Members {
-		if c.Members[i].Learner {
-			learner = &c.Members[i]
-			break
-		}
+	if live < s.p.Replicas {
+		s.register()
 	}
-	addLearner := func() {
-		id := s.nextID
-		s.nextID++
-		r := newReplica(s, id)
-		s.reps[id] = r
+	if s.rollDue && s.chaos && s.settled(member, &c) && s.rec.Uncertain == nil && len(s.rec.Leaving) == 0 {
+		s.rollDue = false
+		voters := s.rec.Voters
+		victim := voters[s.rng.IntN(len(voters))].ID
+		s.logf("graceful leave of %d", victim)
+		s.rec.Leaving = append(s.rec.Leaving, victim)
 		s.stats.Churns++
-		s.logf("add learner %d", id)
-		propose(qpb.ConfChange{Type: qpb.ConfAddLearner, ID: id, UUID: r.uuid})
-		s.start(r)
+		s.register() // the surge pod
 	}
-	voters := c.Voters()
-	switch {
-	case learner != nil:
-		if len(voters) < s.p.Replicas || len(voters) == s.p.Replicas && s.rolling {
-			if member.rn.LearnerReady(learner.ID, 4) == nil {
-				s.logf("promote %d", learner.ID)
-				s.rolling = false
-				propose(qpb.ConfChange{Type: qpb.ConfPromote, ID: learner.ID})
-			}
+	facts := &membership.Facts{Dead: map[qpb.ReplicaID]bool{}, Ready: map[qpb.ReplicaID]bool{}}
+	for _, g := range s.rec.All() {
+		if r := s.reps[g.ID]; r == nil || r.dead {
+			facts.Dead[g.ID] = true
 		}
-	case len(voters) < s.p.Replicas:
-		addLearner()
-	case len(voters) > s.p.Replicas:
-		victim := voters[s.rng.IntN(len(voters)-1)] // never the newest voter
-		s.logf("remove %d (graceful)", victim)
-		propose(qpb.ConfChange{Type: qpb.ConfRemove, ID: victim})
-	case s.rollDue && s.chaos && s.settled(member, &c):
-		s.rollDue, s.rolling = false, true
-		addLearner()
+		facts.Ready[g.ID] = member.rn.LearnerReady(g.ID, 4) == nil
+	}
+	view := &membership.View{Config: c, Effective: st.Effective, Settled: st.Settled}
+	for i := 0; i < 8; i++ {
+		a := membership.Plan(&s.rec, view, facts)
+		switch {
+		case a.Record != nil:
+			s.logf("record: %s", a.Why)
+			s.rec = *a.Record
+			continue
+		case a.Propose != nil:
+			cc := *a.Propose
+			if p := s.pending; p != nil && p.Type == cc.Type && p.ID == cc.ID && s.now < s.pendingAt+1_000 {
+				return // proposed recently; give it time to decide
+			}
+			s.pending, s.pendingAt = &cc, s.now
+			s.logf("propose %v %d (%s)", cc.Type, cc.ID, a.Why)
+			s.guard(member, func() { _, _ = member.rn.ProposeConfChange(cc) })
+			s.drain(member)
+		}
+		return
 	}
 }
 
-// applied reports whether cc's effect is visible in c.
-func applied(c *qpb.Config, cc *qpb.ConfChange) bool {
-	m, ok := c.Member(cc.ID)
-	switch cc.Type {
-	case qpb.ConfAddLearner:
-		return ok || c.WasMember(cc.ID)
-	case qpb.ConfPromote:
-		return ok && !m.Learner || !ok && c.WasMember(cc.ID)
-	case qpb.ConfRemove:
-		return !ok
+// register starts a new process: a fresh replica with the record's next
+// ID, registered as a joiner.
+func (s *Sim) register() {
+	g := s.rec.Register(membership.Reg{PodName: "pod", PodUID: "uid"})
+	if g.ID >= s.nextID {
+		s.nextID = g.ID + 1
 	}
-	return true
+	r := newReplica(s, g.ID)
+	s.rec.Joiners[len(s.rec.Joiners)-1].UUID = r.uuid
+	s.reps[g.ID] = r
+	s.logf("register %d", g.ID)
+	s.start(r)
 }
 
 // retireSafe lets removed replicas exit once their decommission gate holds.

@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	quepaxa "github.com/zachaller/quepaxa-go"
+	"github.com/zachaller/quepaxa-go/membership"
 	"github.com/zachaller/quepaxa-go/qpb"
 )
 
@@ -190,11 +191,11 @@ type Sim struct {
 	retired    map[qpb.ReplicaID]bool // removed and decommissioned
 
 	// Ephemeral mode.
-	windowLosses int             // voters lost in the current repair window
-	pending      *qpb.ConfChange // proposed, not yet seen applied
+	windowLosses int               // voters lost in the current repair window
+	rec          membership.Record // ephemeral: the cluster record
+	pending      *qpb.ConfChange   // last proposed change (throttles repeats)
 	pendingAt    int64
 	rollDue      bool // a graceful replacement is due
-	rolling      bool // a graceful replacement is in progress
 
 	violations []string
 	th         hash.Hash64
@@ -261,8 +262,10 @@ func (s *Sim) run() {
 	}
 	s.nextID = qpb.ReplicaID(p.Replicas + 1)
 	bc := quepaxa.NewBootstrapConfig(p.Params, ids...)
+	s.rec = membership.Record{Generation: 1, ClusterID: 1, NextID: s.nextID, Target: p.Replicas, Formed: true}
 	for _, id := range ids {
 		r := newReplica(s, id)
+		s.rec.Voters = append(s.rec.Voters, membership.Reg{ID: id, UUID: r.uuid, PodName: "pod", PodUID: "uid"})
 		r.snap = &qpb.Snapshot{Meta: qpb.SnapshotMeta{Configs: []qpb.ConfigAt{{Effective: 1, Config: bc.Clone()}}}}
 		s.reps[id] = r
 		s.start(r)

@@ -126,7 +126,7 @@ func TestStoreRobustness(t *testing.T) {
 				tctx, tcancel := context.WithTimeout(context.Background(), d+time.Second)
 				defer tcancel()
 				go ttlChurn(tctx, c)
-				framework.RunDriverTraffic(tctx, func(w int) framework.Driver { return &framework.StoreDriver{C: c, Start: w} }, framework.TrafficOptions{Seed: seed}, h)
+				framework.RunDriverTraffic(tctx, func(w int) framework.Driver { return &framework.StoreDriver{Stores: c.Stores, Start: w} }, framework.TrafficOptions{Seed: seed}, h)
 			}()
 			if sc.faults != nil {
 				sc.faults(ctx, t, c, rng)
@@ -170,7 +170,7 @@ func TestStoreCanaryStaleReads(t *testing.T) {
 		go func() {
 			defer close(done)
 			framework.RunDriverTraffic(ctx, func(w int) framework.Driver {
-				return &framework.StoreDriver{C: c, Stale: true, Start: w}
+				return &framework.StoreDriver{Stores: c.Stores, Stale: true, Start: w}
 			}, framework.TrafficOptions{Seed: seed, Keys: 2, OpTimeout: time.Second}, h)
 		}()
 		for sleep(ctx, rng, 50*time.Millisecond, 150*time.Millisecond) {

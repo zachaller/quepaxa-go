@@ -58,9 +58,11 @@ Every message goes through the wire codec.
   persisting a Ready (an arbitrary prefix of its writes survives).
 - Membership churn: add learner, promote, remove, decommission.
 - Compaction pressure.
-- Memory-only members (`Profile.Ephemeral`): every crash is permanent. A
-  supervisor replaces dead members under new IDs (remove first, then add
-  and promote) and rolls the cluster gracefully. The fault injector follows
+- Memory-only members (`Profile.Ephemeral`): every crash is permanent. The
+  real `membership.Plan` replaces dead members under new IDs, from a
+  cluster record that the simulator keeps. Processes register as a
+  Deployment would start pods, and graceful rollouts mark an old voter as
+  leaving. The fault injector follows
   the repair budget exactly: at most f voter losses per repair window, and
   the window closes only once the cluster is settled (see
   `docs/design.md`, section 5.1).
@@ -166,6 +168,54 @@ out a second `H` proposal (see `docs/design.md`, section 3.1).
     every member;
   - a timed-out write's pending handle resolves to its real outcome;
   - a removed member's writes fail with `ErrNotApplied`.
+
+## Membership
+
+- **Planner model** (`membership/plan_model_test.go`, `make
+  membership-model`). An exhaustive depth-bounded search (about 227k
+  states), plus random walks, runs the real `Plan` against a model of the
+  real cluster:
+  - proposals decide arbitrarily late, in any order, or are lost;
+  - configurations become effective one at a time;
+  - reconcilers act on the newest or a lagging view, and on the current
+    record or one of the last three (a stale read, whose record updates
+    fail the compare-and-swap but whose proposals go through);
+  - processes register, die (with a death certificate) or ask to leave;
+  - a process restarts the store whenever `MayRestart` allows.
+
+  It checks that every governing real voter set is one of the record's
+  candidate sets, and that a restart happens only when no governing
+  configuration has a live quorum. `TestPlanConverges` checks that, once
+  faults stop, a fair reconciler settles with the target number of live
+  voters. Canaries, each of which must be caught:
+  - abandoning a dead member's promotion;
+  - finalizing a promotion before it is effective;
+  - starting a second change while one is uncertain.
+
+  The search found one real bug while it was being written: a learner
+  removal proposed without an intent (see `docs/design.md`, section 5.2).
+- **Deployment robustness** (`TestMembershipRobustness`). A modelled
+  Kubernetes Deployment (`framework.Deployment` on `framework.FakePlatform`)
+  runs pods that embed members through `membership.Runner`, with peer
+  traffic through the fault proxy.
+  - The model covers:
+    - SIGTERM, then a kill after the grace period;
+    - pod objects that disappear once their process exits;
+    - container restarts in the same pod;
+    - rollouts with `maxSurge 1`, `maxUnavailable 0` and a
+      PodDisruptionBudget of 1, which wait for the readiness latch.
+  - Store traffic is tagged with its epoch and checked per epoch.
+  - Scenarios:
+    - `rolling-replacement`
+    - `crash-during-rollout`
+    - `n-minus-one-terminated` (all pods but one, at once)
+    - `lagging-record-cache` (30% of record reads stale)
+    - `isolate-pod-during-rollout`
+    - `majority-loss` (the generation must advance, and a survivor's
+      watch must get `ErrReset`)
+    - `record-deleted`
+  - Every scenario except the last two must finish in its first
+    generation.
 
 ## Robustness suite (Porcupine)
 
@@ -301,6 +351,10 @@ downloads a pinned, checksum-verified TLC release and checks every model.
 | `Reconfig_canary_installTruncates` | snapshot install discards log entries above the snapshot | Recoverability violated |
 | `Reconfig_ephemeral` | memory-only: every failure permanent, the repair-window budget, remove-first replacement | passes (1.26M states) |
 | `Reconfig_canary_draftBudget` | the repair window closes once no lost replica is in the newest configuration | Recoverability violated |
+| `Generation_main` | the membership record and restart rule against the real configuration: three voters, a joiner, two deaths, late and repeated proposals | passes (383k states) |
+| `Generation_canary_abandonIntent` | a dead member's promotion is dropped | RecordCoversReal violated |
+| `Generation_canary_finalizeEarly` | a promotion is finalized before it is effective | SafeRestart violated |
+| `Generation_canary_twoUncertain` | a second change starts while one is uncertain | SafeRestart violated |
 
 The abstractions are explained in each spec's header comment. Each one is
 sound for the properties checked. What is **not** model-checked:
