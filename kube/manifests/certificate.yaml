@@ -1,0 +1,50 @@
+# The shared peer certificate, issued by cert-manager from a private CA.
+# Every pod mounts the same Secret (tls.crt, tls.key, ca.crt); peers verify
+# the name quepaxa-peer, not an address. Renewals are picked up without a
+# restart. Any other way of producing the Secret works too.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: my-controller-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: my-controller-peer-ca
+spec:
+  isCA: true
+  commonName: my-controller-peer-ca
+  secretName: my-controller-peer-ca
+  duration: 87600h # 10 years: rotating the CA needs a rollout
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: my-controller-selfsigned
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: my-controller-peer-ca
+spec:
+  ca:
+    secretName: my-controller-peer-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: my-controller-peer
+spec:
+  secretName: my-controller-peer-tls
+  commonName: quepaxa-peer
+  dnsNames: [quepaxa-peer]
+  usages: [server auth, client auth]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: my-controller-peer-ca
+    kind: Issuer

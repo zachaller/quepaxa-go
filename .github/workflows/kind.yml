@@ -1,0 +1,38 @@
+name: kind
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      QUEPAXA_ARTIFACTS: ${{ github.workspace }}/artifacts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            go.sum
+            kube/go.sum
+      - name: Install kind
+        run: go install sigs.k8s.io/kind@v0.33.0
+      - name: Create the cluster
+        run: kind create cluster --config kube/e2e/kind.yaml --wait 180s
+      - name: Build and load the test image
+        run: make kube-image && kind load docker-image quepaxa-e2e:dev
+      - name: End-to-end test
+        run: make kube-e2e
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl get nodes,pods,events -A -o wide || true
+          kubectl -n quepaxa-e2e get configmap my-controller-kv -o yaml || true
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: kind-e2e-artifacts
+          path: artifacts/

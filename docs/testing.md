@@ -13,6 +13,9 @@ and every layer is runnable locally with `make`.
 | WAL crash, fault-injection and randomized recovery | `wal/`, `walstore/`, `vfs/` | `make test` |
 | Linearizability under faults, in-process | `tests/robustness/` | `make robustness` |
 | Multi-process chaos | `tests/e2e/` | `make e2e` |
+| Membership planner model | `membership/` | `make membership-model` |
+| Kubernetes adapter, manifests | `kube/` (nested module) | `make kube-test` |
+| Kubernetes end-to-end (kind) | `kube/e2e/` | `make kube-e2e` (needs a kind cluster; CI) |
 | TLA+ model checking | `tla/` | `make tla` |
 | Benchmarks | root, `qpb`, `wal`, `tests/bench` | `make bench` |
 
@@ -217,6 +220,54 @@ out a second `H` proposal (see `docs/design.md`, section 3.1).
   - Every scenario except the last two must finish in its first
     generation.
 
+## Kubernetes
+
+- **`kube` unit tests** (`make kube-test`) run with client-go's fake
+  clientset, plus a reactor that enforces resourceVersions as the API
+  server does (the fake tracker ignores them).
+  - **Platform.** The record's compare-and-swap: create, stale update,
+    deleted record, a ConfigMap made by hand. Pod reads, including
+    terminal phases.
+  - **`TestMembersOnFakeAPI`.** Real `kube.Member`s, over mutual TLS:
+    - they form a cluster through the ConfigMap and serve the store;
+    - they survive a rolling replacement of every original pod: surge
+      one, wait until it is ready, stop an old one gracefully;
+    - the epoch, the data and the record are checked afterwards.
+  - **Peer TLS.**
+    - Renewed certificates are picked up.
+    - A half-written update keeps the last good pair.
+    - A foreign CA is refused, as is another name.
+  - **`TestManifests`** checks the shipped manifests against the settings
+    that keep rollouts safe, and against the code's defaults:
+    - surge and unavailability, the PDB and the readiness probe path;
+    - the grace period against `LeaveTimeout`, and the downward-API
+      environment;
+    - RBAC on the record and pods, the network policy on the peer port,
+      and the certificate's name and usages.
+  - The e2e test is compiled (`go vet -tags e2e`).
+- **Kind end-to-end** (`make kube-e2e`, workflow `kind`). On a kind
+  cluster with three workers it deploys the shipped manifests:
+  - the test image (`kube/e2e/app`): a controller-runtime manager with a
+    `kube.Member` and an HTTP API for store operations;
+  - a generated peer certificate, and a NodePort Service for the test
+    API.
+
+  Each scenario runs Porcupine-checked traffic, through the Service, over
+  every ready pod. It waits until the Deployment and the record have
+  settled, then checks the history per epoch:
+  - **rollout restart** (template change);
+  - **pod deletion** (a voter, graceful);
+  - **node drain** (cordon, then evict through the PDB, which lets one
+    pod go at a time);
+  - **majority loss** (two of three voters force-deleted).
+
+  Only majority loss may start a new generation. On failure, pod logs,
+  events and the record go to the uploaded artifacts.
+
+  The kind test cannot run in the development container: nested
+  containers there cannot set `oom_score_adj`, so kind's pods never start.
+  It runs in GitHub Actions.
+
 ## Robustness suite (Porcupine)
 
 `tests/robustness` runs real servers (WAL, TCP, HTTP API) in the test
@@ -394,7 +445,8 @@ are each rejected, so the check is not vacuous.
 
 | Workflow | What it runs |
 |---|---|
-| `ci` | build, vet, lint, `make test` (race detector), canaries, a 300-seed simulator sweep, fuzz smoke |
+| `ci` | build, vet, lint, `make test` (race detector), canaries, the membership model, a 300-seed simulator sweep, fuzz smoke; a `kube` job: lint and `make kube-test` |
+| `kind` | the Kubernetes end-to-end test on a kind cluster, uploading logs on failure |
 | `robustness` | in-process robustness and multi-process e2e, uploading reports on failure |
 | `nightly` | 20,000-seed simulator sweep, 5-minute fuzzing per target, long robustness and e2e runs |
 | `bench` | on pull requests: protocol, codec and WAL micro-benchmarks of head vs. base, compared with benchstat in the job summary |

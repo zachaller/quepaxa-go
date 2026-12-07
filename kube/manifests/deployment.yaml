@@ -1,0 +1,79 @@
+# A controller that embeds the memory-only store. The settings marked
+# "required" are what keeps rollouts and drains from losing the store; see
+# docs/kubernetes.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-controller
+  labels:
+    app: my-controller
+spec:
+  # Voters (3) plus one warm learner, so that a replacement for a voter is
+  # usually ready before it is needed.
+  replicas: 4
+  # Pods turn ready only once the store has settled after a change.
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # required: replace one pod at a time
+      maxUnavailable: 0  # required
+  selector:
+    matchLabels:
+      app: my-controller
+  template:
+    metadata:
+      labels:
+        app: my-controller
+    spec:
+      serviceAccountName: my-controller
+      # Above the manager's GracefulShutdownTimeout, which is above the
+      # member's LeaveTimeout (45s by default).
+      terminationGracePeriodSeconds: 60
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: my-controller
+      containers:
+        - name: controller
+          image: example.com/my-controller:latest
+          env:
+            # Required: the pod's identity, through the downward API.
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - name: RECORD_NAME
+              value: my-controller-kv
+          ports:
+            - name: peer
+              containerPort: 7480
+            - name: probes
+              containerPort: 8081
+          # Required: the readiness latch (kube.Member.ReadyCheck).
+          readinessProbe:
+            httpGet: {path: /readyz, port: probes}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: probes}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          volumeMounts:
+            - name: peer-tls
+              mountPath: /etc/quepaxa/tls
+              readOnly: true
+      volumes:
+        - name: peer-tls
+          secret:
+            secretName: my-controller-peer-tls

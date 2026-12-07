@@ -1,0 +1,11 @@
+# Required: voluntary disruptions (node drains) take one pod at a time, and
+# the next only once the store has settled and the replacement is ready.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: my-controller
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: my-controller
